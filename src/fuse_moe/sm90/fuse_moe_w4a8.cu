@@ -8,15 +8,24 @@
 
 namespace hpc {
 namespace fuse_moe {
+
+bool fuse_moe_w4a8_warp_decode_async(void *output, const void *x, const float *x_scale,
+                                     const void *w13, const uint8_t *s13, const float *ss13,
+                                     const void *w2, const uint8_t *s2, const float *ss2,
+                                     const int *ids, const float *weights, void *middle_bf16,
+                                     void *middle_fp8, float *middle_scale, int num_seq, int top_k,
+                                     cudaStream_t stream);
+
 namespace {
 
 constexpr int kExperts = 256, kHidden = 2048, kIntermediate = 512;
+constexpr int kWarpDecodeMaxRoutes = 8;
 
 struct Workspace {
   size_t bytes = 0;
   unsigned char *base;
   int rows, tasks13, tasks2;
-  bool paired_gateup;
+  bool warp_decode, paired_gateup;
   group_gemm_cp_async::W4A8GemmPlan plan13, plan2;
   void *a13, *a2, *y13, *y2;
   float *as13, *as2;
@@ -31,6 +40,15 @@ struct Workspace {
 
   Workspace(void *memory, int m, int topk) : base(static_cast<unsigned char *>(memory)) {
     rows = m * topk;
+    warp_decode = rows <= kWarpDecodeMaxRoutes || (m == 2 && topk == 8);
+    a13 = take(size_t(m) * kHidden);
+    as13 = static_cast<float *>(take(size_t(m) * kHidden / 128 * sizeof(float)));
+    a2 = take(size_t(rows) * kIntermediate);
+    as2 = static_cast<float *>(take(size_t(rows) * kIntermediate / 128 * sizeof(float)));
+    if (warp_decode) {
+      y13 = take(size_t(rows) * kIntermediate * sizeof(__nv_bfloat16));
+      return;
+    }
     plan13 = group_gemm_cp_async::group_gemm_w4a8_plan(rows, 2 * kIntermediate, kHidden);
     plan2 = group_gemm_cp_async::group_gemm_w4a8_plan(rows, kHidden, kIntermediate);
     paired_gateup = plan13.tile_n >= 256;
@@ -39,10 +57,6 @@ struct Workspace {
     int max_tiles = (rows + active * (plan13.tile_m - 1)) / plan13.tile_m;
     tasks13 = max_tiles * (2 * kIntermediate / plan13.tile_n);
     tasks2 = max_tiles * (kHidden / plan2.tile_n);
-    a13 = take(size_t(m) * kHidden);
-    as13 = static_cast<float *>(take(size_t(m) * kHidden / 128 * sizeof(float)));
-    a2 = take(size_t(rows) * kIntermediate);
-    as2 = static_cast<float *>(take(size_t(rows) * kIntermediate / 128 * sizeof(float)));
     y13 = paired_gateup ? nullptr : take(size_t(rows) * 2 * kIntermediate * 2);
     y2 = take(size_t(rows) * kHidden * 2);
     row_indices = static_cast<int *>(take(size_t(rows) * sizeof(int)));
@@ -68,6 +82,11 @@ bool fuse_moe_w4a8_async(void *output, const void *x, const void *w13, const uin
                          int top_k, cudaStream_t stream) {
   if (num_seq == 0) return true;
   Workspace w(workspace, num_seq, top_k);
+  if (w.warp_decode) {
+    w4a8_quantize_async<kHidden, false>(x, w.a13, w.as13, num_seq, stream);
+    return fuse_moe_w4a8_warp_decode_async(output, w.a13, w.as13, w13, s13, ss13, w2, s2, ss2, ids,
+                                           weights, w.y13, w.a2, w.as2, num_seq, top_k, stream);
+  }
   w4a8_quantize_async<kHidden, false>(x, w.a13, w.as13, num_seq, stream,
                                       num_seq > 128 ? w.seqlens : nullptr);
   fuse_moe_cp_async::count_and_build_indices_async(

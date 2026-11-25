@@ -18,10 +18,7 @@ __device__ __forceinline__ void quantize_w4a8_group(vec_t<float, 4> values, __nv
   float maximum = 0.f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) maximum = fmaxf(maximum, fabsf(values[i]));
-#pragma unroll
-  for (int offset = 16; offset > 0; offset /= 2) {
-    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
-  }
+  maximum = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(maximum)));
   // The frozen DynamicGroup FP32 scale uses a floor, not an additive epsilon.
   const float scale = fmaxf(maximum / 448.f, 1e-30f);
   const float inverse = 1.f / scale;

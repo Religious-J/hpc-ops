@@ -59,7 +59,7 @@ __device__ __forceinline__ void issue_w4a8_activation(ActivationCopy &destinatio
   }
 }
 
-template <class Config, bool kGather, class TmaA, class TmaAS>
+template <class Config, bool kGather, class TmaA, class TmaAS, bool kFineTail>
 __global__ void __launch_bounds__(Config::kThreads,
                                   kGather &&Config::kTileM == 8 && Config::kTileN == 256 ? 3 : 2)
     group_gemm_w4a8_kernel(void *__restrict__ output, const void *__restrict__ input,
@@ -87,6 +87,7 @@ __global__ void __launch_bounds__(Config::kThreads,
   constexpr int k = kGather ? 2048 : 512;
   constexpr bool kTmaInput = !std::is_same_v<TmaA, decltype(nullptr)>;
   static_assert(kStages >= 2);
+  static_assert(!kFineTail || kTmaInput);
   static_assert(!kTmaInput || (!kGather && kM == 40 && kN == 256 && kStages == k / kK));
   static_assert(!kTmaInput || Config::shm_y <= 2 * Config::kPackedStageBytes);
 
@@ -124,9 +125,9 @@ __global__ void __launch_bounds__(Config::kThreads,
       static_assert(kStages * sizeof(uint64_t) <= kM * sizeof(int));
       for (int stage = begin; stage < end; ++stage) {
         auto *barrier = ready + stage;
-        Barrier::arrive_and_expect_tx(
-            barrier, kABytes + Config::kPackedStageBytes + Config::kRelativeStageBytes +
-                         (stage == 0 ? kASBytes : 0));
+        Barrier::arrive_and_expect_tx(barrier, kABytes + Config::kPackedStageBytes +
+                                                   Config::kRelativeStageBytes +
+                                                   (stage == 0 ? kASBytes : 0));
         // TMA zero-fills past the physical tensor bounds. The epilogue drops
         // expert padding, including in-bounds rows copied from the next expert.
         auto a_coords = tma_a.get_tma_tensor(make_shape(source_rows, Int<k>{}));
@@ -135,8 +136,8 @@ __global__ void __launch_bounds__(Config::kThreads,
                               shared_a + stage * kABytes / sizeof(Tin), coords...);
         });
         if (stage == 0)
-          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, cache_hint,
-                                 shared_scales, row * num_k);
+          SM90_TMA_LOAD_1D::copy(tma_as.get_tma_descriptor(), barrier, cache_hint, shared_scales,
+                                 row * num_k);
         const auto *weight_plane =
             weight + (static_cast<int64_t>(task.x) * (k / 64) + stage * 2) * n * 8 + col * 8;
         auto *packed = shared_w + stage * Config::kPackedStageBytes;
@@ -247,8 +248,8 @@ __global__ void __launch_bounds__(Config::kThreads,
 #pragma unroll
         for (int value = 0; value < size<0>(total); ++value) {
           const int row = get<1>(coordinates(value, panel, Int<0>{}));
-          total(value, panel, Int<0>{}) += partial(value, Int<0>{}, Int<0>{}) *
-                                           scale[row * (kTmaInput ? num_k : 1)];
+          total(value, panel, Int<0>{}) +=
+              partial(value, Int<0>{}, Int<0>{}) * scale[row * (kTmaInput ? num_k : 1)];
         }
       };
 
@@ -291,8 +292,9 @@ __global__ void __launch_bounds__(Config::kThreads,
           gemm(mma, decoded_weight(_, _, Int<2>{}), a_fragment(_, _, Int<2>{}), partial);
           gemm(mma, decoded_weight(_, _, Int<3>{}), a_fragment(_, _, Int<3>{}), partial);
           warpgroup_commit_batch();
-          if constexpr (!kTmaInput &&
-                        decltype(panel)::value + 1 == Config::kPanelsPerWarpGroup) {
+          constexpr bool kEarlyRefill = kGather && kM == 40;
+          constexpr int kRefillPanel = kEarlyRefill ? 0 : Config::kPanelsPerWarpGroup - 1;
+          if constexpr (!kTmaInput && decltype(panel)::value == kRefillPanel) {
             if constexpr (kM == 40) {
               prefetch(tile + kStages - 1, stage == 0 ? kStages - 1 : stage - 1);
             } else if (tile + 1 < num_k) {
@@ -364,7 +366,20 @@ __global__ void __launch_bounds__(Config::kThreads,
       __syncthreads();
       if constexpr (kTmaInput) load_tma_stages(block, 2, kStages);
     };
-    if constexpr (kGather && kM == 40) {
+    if constexpr (kFineTail) {
+      // Narrow the WGMMA fragment while retaining the M40 TMA and output strides.
+      const int remaining_rows = valid_rows - tile_m * kM;
+      if (remaining_rows <= 8)
+        run_math(Int<8>{});
+      else if (remaining_rows <= 16)
+        run_math(Int<16>{});
+      else if (remaining_rows <= 24)
+        run_math(Int<24>{});
+      else if (remaining_rows <= 32)
+        run_math(Int<32>{});
+      else
+        run_math(Int<40>{});
+    } else if constexpr (kGather && kM == 40) {
       const int remaining_rows = valid_rows - tile_m * kM;
       const int tile_rows = remaining_rows < kM ? remaining_rows : kM;
       if (tile_rows <= 32)
@@ -421,9 +436,9 @@ bool group_gemm_w4a8_async(void *output, const void *x, const float *x_scale, co
     constexpr bool kGather = decltype(gather_tag)::value;
     using Config = w4a8_detail::W4A8GemmConfig<bfloat16_t, kM, kN, 128, kStages>;
     const int shared = Config::kShmSize + kM * sizeof(int);
-    auto enqueue = [&](auto tma_a, auto tma_as) {
+    auto enqueue = [&]<bool kFineTail = false>(auto tma_a, auto tma_as) {
       auto kernel = kernels::group_gemm_w4a8_kernel<Config, kGather, decltype(tma_a),
-                                                  decltype(tma_as)>;
+                                                    decltype(tma_as), kFineTail>;
       if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) !=
           cudaSuccess)
         return;
@@ -436,19 +451,22 @@ bool group_gemm_w4a8_async(void *output, const void *x, const float *x_scale, co
           seqlens, cu_seqlens, static_cast<const int4 *>(task_map), task_map_len, source_rows,
           output_scale, tma_a, tma_as);
       launched = cudaGetLastError() == cudaSuccess;
-    };
+    };  // NOLINT(readability/braces): templated lambda.
     if constexpr (!kGather && kM == 40 && kN == 256 && kStages == 4) {
       if (output_rows >= 32768) {
-        auto a = make_tensor(make_gmem_ptr(static_cast<const typename Config::Tin *>(x)),
-                             make_shape(source_rows, Int<512>{}), make_stride(Int<512>{}, Int<1>{}));
+        auto a =
+            make_tensor(make_gmem_ptr(static_cast<const typename Config::Tin *>(x)),
+                        make_shape(source_rows, Int<512>{}), make_stride(Int<512>{}, Int<1>{}));
         auto scales = make_tensor(make_gmem_ptr(x_scale), make_shape(source_rows * 4));
-        auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, a,
-                                   take<0, 2>(typename Config::SmemLayoutA{}));
-        auto tma_as = make_tma_copy(SM90_TMA_LOAD{}, scales,
-                                    make_layout(make_shape(Int<4 * kM>{})));
+        auto tma_a = make_tma_copy(SM90_TMA_LOAD{}, a, take<0, 2>(typename Config::SmemLayoutA{}));
+        auto tma_as =
+            make_tma_copy(SM90_TMA_LOAD{}, scales, make_layout(make_shape(Int<4 * kM>{})));
         static_assert(decltype(tma_a)::NumValSrc == kM * 128);
         static_assert(decltype(tma_as)::NumValSrc == kM * 4);
-        enqueue(tma_a, tma_as);
+        if (output_rows <= 40960)
+          enqueue.template operator()<true>(tma_a, tma_as);
+        else
+          enqueue(tma_a, tma_as);
         return;
       }
     }

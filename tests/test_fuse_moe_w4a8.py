@@ -83,18 +83,20 @@ def _reference(arguments, raw):
     x, *_, ids, weights = arguments
     m, top_k = ids.shape
     flat_ids = ids.flatten()
-    active = flat_ids.unique().cpu().tolist()
+    valid = (ids >= 0) & (ids < raw["w13"][0].size(0))
+    active = ids[valid].unique().cpu().tolist()
     qx = _quant_dequant(x)
-    gate_up = torch.empty(m * top_k, 1024, device=x.device, dtype=torch.bfloat16)
+    gate_up = torch.zeros(m * top_k, 1024, device=x.device, dtype=torch.bfloat16)
     for expert in active:
         slots = torch.where(flat_ids == expert)[0]
         gate_up[slots] = (qx[slots // top_k] @ _decode_expert(raw["w13"], expert).T).bfloat16()
     middle = (F.silu(gate_up[:, :512].float()) * gate_up[:, 512:].float()).bfloat16()
     qm = _quant_dequant(middle)
-    down = torch.empty(m * top_k, 2048, device=x.device, dtype=torch.bfloat16)
+    down = torch.zeros(m * top_k, 2048, device=x.device, dtype=torch.bfloat16)
     for expert in active:
         slots = torch.where(flat_ids == expert)[0]
         down[slots] = (qm[slots] @ _decode_expert(raw["w2"], expert).T).bfloat16()
+    weights = torch.where(valid, weights, 0.0)
     return (down.reshape(m, top_k, 2048).float() * weights[..., None]).sum(1).bfloat16()
 
 
@@ -107,7 +109,24 @@ def _assert_reference(actual, reference):
 
 @requires_sm90
 @pytest.mark.parametrize(
-    "m,top_k", [(1, 1), (1, 8), (4, 8), (16, 8), (17, 2), (129, 8), (1024, 8), (2048, 8)]
+    "m,top_k",
+    [
+        (1, 1),
+        (1, 7),
+        (1, 8),
+        (2, 4),
+        (2, 7),
+        (2, 8),
+        (3, 8),
+        (4, 8),
+        (8, 1),
+        (9, 1),
+        (16, 8),
+        (17, 2),
+        (129, 8),
+        (1024, 8),
+        (2048, 8),
+    ],
 )
 def test_w4a8_moe_original_mxfp4_reference(moe_case, m, top_k):
     arguments, raw = moe_case(m, top_k)
@@ -142,12 +161,8 @@ def test_w4a8_moe_full_relative_exponent_range(moe_case):
     _assert_reference(hpc.fuse_moe_w4a8(*inputs), _reference(inputs, extreme))
 
 
-@requires_sm90
-@pytest.mark.parametrize("m", [1, 16, 64, 256, 1024])
-def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
-    arguments, raw = moe_case(m, 8)
-    x, *_, ids, weights = arguments
-    output = torch.empty_like(x)
+def _capture_moe(arguments):
+    output = torch.empty_like(arguments[0])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -159,11 +174,22 @@ def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
     with torch.cuda.graph(graph, stream=stream):
         actual = hpc.fuse_moe_w4a8(*arguments, output=output)
     assert actual.data_ptr() == output.data_ptr()
+    return graph, actual
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "m,top_k", [(1, 8), (2, 4), (2, 8), (3, 8), (8, 1), (16, 8), (64, 8), (256, 8), (1024, 8)]
+)
+def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m, top_k):
+    arguments, raw = moe_case(m, top_k)
+    x, *_, ids, weights = arguments
+    graph, output = _capture_moe(arguments)
     distributed = (torch.arange(ids.numel(), device=ids.device).reshape_as(ids) % 256).int()
     concentrated = (
-        torch.tensor([255, 255, 17, 0, 17, 1, 1, 255], device=ids.device, dtype=torch.int32)
+        torch.tensor([255, 255, 17, 0, 17, 1, 1, 255], device=ids.device, dtype=torch.int32)[:top_k]
         if m == 1
-        else torch.arange(8, device=ids.device, dtype=torch.int32)
+        else torch.arange(top_k, device=ids.device, dtype=torch.int32)
     ).expand_as(ids)
     routes = [distributed, concentrated] * 2
     if m == 1024:
@@ -182,7 +208,37 @@ def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m):
         output.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        _assert_reference(actual, reference)
+        _assert_reference(output, reference)
+
+
+@requires_sm90
+@pytest.mark.parametrize("m,top_k", [(1, 8), (2, 4), (2, 8), (8, 1)])
+def test_w4a8_moe_graph_ignores_invalid_expert_weights(moe_case, m, top_k):
+    arguments, raw = moe_case(m, top_k)
+    ids, weights = arguments[-2:]
+    original_ids, original_weights = ids.clone(), weights.clone()
+    graph, output = _capture_moe(arguments)
+
+    def replay_and_check():
+        reference = _reference(arguments, raw)
+        output.fill_(float("nan"))
+        graph.replay()
+        _assert_reference(output, reference)
+
+    replay_and_check()
+    initial = output.clone()
+    ids.flatten()[:3] = ids.new_tensor([-1, 256, torch.iinfo(ids.dtype).max])
+    weights.flatten()[:3] = weights.new_tensor([float("nan"), float("inf"), -float("inf")])
+    replay_and_check()
+    ids.fill_(-1)
+    weights.fill_(float("nan"))
+    replay_and_check()
+    assert output.count_nonzero().item() == 0
+
+    ids.copy_(original_ids)
+    weights.copy_(original_weights)
+    replay_and_check()
+    assert torch.equal(output.view(torch.int16), initial.view(torch.int16))
 
 
 @requires_sm90

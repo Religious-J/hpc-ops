@@ -21,6 +21,8 @@ CUTE_HOST_DEVICE constexpr auto select_rs_mma() {
     return cute::SM90_64x8x32_F32E4M3E4M3_RS_TN<>{};
   } else if constexpr (kTileM == 16) {
     return cute::SM90_64x16x32_F32E4M3E4M3_RS_TN<>{};
+  } else if constexpr (kTileM == 24) {
+    return cute::SM90_64x24x32_F32E4M3E4M3_RS_TN<>{};
   } else if constexpr (kTileM == 32) {
     return cute::SM90_64x32x32_F32E4M3E4M3_RS_TN<>{};
   } else {

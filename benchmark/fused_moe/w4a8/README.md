@@ -1,10 +1,15 @@
 # H20 W4A8 routed MoE
 
-`hpc.fuse_moe_w4a8` runs the complete native SM90 routed expert FFN:
-GPU routing, group128 FP8 activation quantization, two W4A8 GEMMs,
-SiLU/multiply, and weighted Top-K reduction. It supports E256/H2048/I512,
+`hpc.fuse_moe_w4a8` runs the complete SM90 routed expert FFN:
+group128 FP8 activation quantization, W13, SiLU/multiply, intermediate
+quantization, W2, and weighted Top-K reduction. It supports E256/H2048/I512,
 BF16 input/output, and 1–8 selected experts per token. Router/Top-K selection,
 shared experts and communication are outside this operator and benchmark.
+
+When `M * TopK <= 8` or `M == 2 && TopK == 8`, direct warp kernels consume
+the supplied expert IDs. The other shapes use GPU route grouping and WGMMA.
+See [the H20 implementation and validation report](H20_REPORT.md) for the
+retained dispatch, performance measurements and experiment coverage.
 
 ```python
 import hpc
@@ -32,8 +37,9 @@ Forward inputs must be contiguous on the same CUDA device. IDs must be in
 `[0,256)`; forward does not read them back to the CPU for validation. Input and
 packed weight/relative-scale storage must be 16-byte aligned. An optional output
 must be contiguous BF16 `[M,2048]`, 16-byte aligned, and not overlap inputs.
-Routing metadata is rebuilt on the GPU, including when values change during
-CUDA Graph replay. Runtime and preparation require no installed Humming package.
+The direct warp path reads expert IDs on each forward. The WGMMA path rebuilds
+routing metadata on the GPU, including when values change during CUDA Graph
+replay. Runtime and preparation require no installed Humming package.
 
 `bench_moe_e2e.py` compares the complete native operator with external Humming.
 `bench_humming_baseline.py` and `common.py` retain the frozen baseline,
@@ -46,6 +52,8 @@ python3 -m pytest -q tests/test_w4a8_prepare.py tests/test_fuse_moe_w4a8.py
 python3 benchmark/fused_moe/w4a8/bench_moe_e2e.py \
   --fixture /path/to/canonical-e256.pt --output native-moe.json --cold
 ```
+
+Add `--tokens 1,2,3,4,5,6,7,8` to cover every small-token count.
 
 Keep the original fixture SHA256
 `50823fdf999ff9250137da24f028af68a7eac3c8e4d1c6289e5d79860182f859`.
@@ -62,5 +70,4 @@ Graph-only harness with a native preparation adapter.
 The independent reference decodes original MXFP4, emulates group128 E4M3
 quantization with `max(amax / 448, 1e-30)`, and uses FP32 dots/SiLU/sum with
 BF16 stage boundaries. Every result must be finite with relative L2 below
-0.035. Performance acceptance still requires the same paired warm/cold Graph
-runs; changing the implementation or preparation API alone establishes no gain.
+0.035. Compare paired runs using the same Graph and cache settings.
