@@ -40,9 +40,13 @@ torch::Tensor fuse_moe_w4a8_entry(const torch::Tensor &x, const torch::Tensor &w
   TORCH_CHECK(ss13.scalar_type() == at::kFloat && ss2.scalar_type() == at::kFloat &&
                   topk_weights.scalar_type() == at::kFloat,
               "common weight and Top-K scales must be FP32");
-  TORCH_CHECK(w13.sizes() == at::IntArrayRef({256, 32, 8192}) &&
-                  w2.sizes() == at::IntArrayRef({256, 8, 16384}),
-              "packed weights must have E256/H2048/I512 native packed-K shapes");
+  TORCH_CHECK(w13.sizes() == at::IntArrayRef({256, 32, 8192}),
+              "packed gate-up weights must have shape [256,32,8192]");
+  const bool w2_n128 = w2.sizes() == at::IntArrayRef({256, 16, 16, 512});
+  const bool w2_k32 = w2_n128 || w2.sizes() == at::IntArrayRef({256, 16, 8192});
+  TORCH_CHECK(
+      w2_k32 || w2.sizes() == at::IntArrayRef({256, 8, 16384}),
+      "packed down weights must have shape [256,8,16384], [256,16,8192], or [256,16,16,512]");
   TORCH_CHECK(s13.sizes() == at::IntArrayRef({256, 64, 1024}) &&
                   s2.sizes() == at::IntArrayRef({256, 16, 2048}) &&
                   ss13.sizes() == at::IntArrayRef({256}) && ss2.sizes() == at::IntArrayRef({256}),
@@ -81,12 +85,12 @@ torch::Tensor fuse_moe_w4a8_entry(const torch::Tensor &x, const torch::Tensor &w
   bool launched = false;
   HPC_ARCH_DISPATCH(
       "fuse_moe_w4a8", 90,
-      launched = fuse_moe_w4a8_async(y.mutable_data_ptr(), x.const_data_ptr(), w13.const_data_ptr(),
-                                     s13.const_data_ptr<uint8_t>(), ss13.const_data_ptr<float>(),
-                                     w2.const_data_ptr(), s2.const_data_ptr<uint8_t>(),
-                                     ss2.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
-                                     topk_weights.const_data_ptr<float>(),
-                                     workspace.mutable_data_ptr(), num_seq, top_k, stream));
+      launched = fuse_moe_w4a8_async(
+          y.mutable_data_ptr(), x.const_data_ptr(), w13.const_data_ptr(),
+          s13.const_data_ptr<uint8_t>(), ss13.const_data_ptr<float>(), w2.const_data_ptr(),
+          s2.const_data_ptr<uint8_t>(), ss2.const_data_ptr<float>(), topk_ids.const_data_ptr<int>(),
+          topk_weights.const_data_ptr<float>(), workspace.mutable_data_ptr(), num_seq, top_k,
+          stream, w2_k32, w2_n128));
   TORCH_CHECK(launched, "fuse_moe_w4a8 launch failed");
   return y;
 }

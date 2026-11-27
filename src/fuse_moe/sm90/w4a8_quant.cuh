@@ -62,9 +62,16 @@ __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp
 
 // One warp quantizes one contiguous group of 128 values. The scale layout is
 // row-major [rows,kWidth/128], matching the native W4A8 GEMM's input contract.
-template <int kWidth, bool kActivate, bool kReset = false>
+template <int kWidth, bool kActivate, bool kReset = false, bool kRouteGuard = false>
 __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *output, float *scales,
-                                  int rows, int *reset_seqlens = nullptr) {
+                                  int rows, int *reset_seqlens = nullptr,
+                                  const int *selected_tile_n = nullptr,
+                                  const int *valid_rows = nullptr) {
+  if constexpr (kRouteGuard) {
+    static_assert(kActivate && !kReset);
+    if (*selected_tile_n != 128) return;
+    rows = *valid_rows;
+  }
   if constexpr (kReset) {
     // Complete native MoE counter reset even for warps past the quantization tail.
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < 256; i += gridDim.x * blockDim.x)
@@ -98,7 +105,9 @@ __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *out
 // shape [rows,2*kWidth]; the two private MoE widths are known at compile time.
 template <int kWidth, bool kActivate>
 inline void w4a8_quantize_async(const void *input, void *output, float *scales, int rows,
-                                cudaStream_t stream, int *reset_seqlens = nullptr) {
+                                cudaStream_t stream, int *reset_seqlens = nullptr,
+                                const int *selected_tile_n = nullptr,
+                                const int *valid_rows = nullptr) {
   static_assert(kWidth > 0 && kWidth % 128 == 0);
   if (rows == 0) return;
   const int64_t groups = static_cast<int64_t>(rows) * (kWidth / 128);
@@ -106,8 +115,13 @@ inline void w4a8_quantize_async(const void *input, void *output, float *scales, 
   const auto *source = static_cast<const __nv_bfloat16 *>(input);
   auto *destination = static_cast<__nv_fp8_e4m3 *>(output);
   if constexpr (kActivate) {
-    w4a8_kernels::w4a8_quant_kernel<kWidth, true>
-        <<<grid, 128, 0, stream>>>(source, destination, scales, rows);
+    if (selected_tile_n != nullptr) {
+      w4a8_kernels::w4a8_quant_kernel<kWidth, true, false, true><<<grid, 128, 0, stream>>>(
+          source, destination, scales, rows, nullptr, selected_tile_n, valid_rows);
+    } else {
+      w4a8_kernels::w4a8_quant_kernel<kWidth, true>
+          <<<grid, 128, 0, stream>>>(source, destination, scales, rows);
+    }
   } else if (reset_seqlens != nullptr) {
     w4a8_kernels::w4a8_quant_kernel<kWidth, false, true>
         <<<grid, 128, 0, stream>>>(source, destination, scales, rows, reset_seqlens);

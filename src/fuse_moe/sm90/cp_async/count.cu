@@ -53,16 +53,45 @@ __global__ void count_seq_kernel(const int *topk_ids_ptr, int *topk_pos_ptr, int
 }
 
 // Compute cu_seqlens and cu_tiles, then reset seqlens for the index-build kernel.
-template <int kThreadPerBlock, int kGroupPerThread, int kTileM, bool kUsePDL = false>
+template <int kThreadPerBlock, int kGroupPerThread, int kTileM, bool kUsePDL = false,
+          bool kAdaptiveM = false>
 __global__ void count_cuseq_kernel(int *seqlens_ptr, int *cu_seqlens_ptr, int *tiles_ptr,
-                                   int *cu_tiles_ptr, int num_expert) {
+                                   int *cu_tiles_ptr, int num_expert, int *selected_m) {
   int idx = threadIdx.x + blockDim.x * blockIdx.x;
 
   int thread_seqs[kGroupPerThread];
   int thread_tiles[kGroupPerThread];
+  bool full_expert[kGroupPerThread]{};
 
   if constexpr (kUsePDL) {
     cudaGridDependencySynchronize();
+  }
+
+  [[maybe_unused]] int tile_m = kTileM;
+  if constexpr (kAdaptiveM) {
+    using TileReduce = cub::BlockReduce<unsigned, kThreadPerBlock>;
+    __shared__ typename TileReduce::TempStorage tile_storage;
+    __shared__ int route_m;
+    // At M256/Top-8 the maximum totals are 256 experts, 368 M16 tiles
+    // and 300 M40 tiles. Three base-512 fields share one block reduction.
+    constexpr unsigned radix = 512;
+    unsigned counts = 0;
+#pragma unroll
+    for (int i = 0; i < kGroupPerThread; ++i) {
+      const int expert = idx * kGroupPerThread + i;
+      const unsigned rows = expert < num_expert ? seqlens_ptr[expert] : 0;
+      counts += (rows != 0) * radix * radix + ((rows + 15) / 16) * radix + (rows + 39) / 40;
+    }
+    const unsigned totals = TileReduce(tile_storage).Sum(counts);
+    if (idx == 0) {
+      const unsigned active = totals / (radix * radix);
+      const unsigned tiles16 = (totals / radix) % radix;
+      const unsigned tiles40 = totals % radix;
+      route_m = active <= 128 || 5 * tiles40 <= 4 * tiles16 ? 40 : 16;
+      *selected_m = route_m;
+    }
+    __syncthreads();
+    tile_m = route_m;
   }
 
 #pragma unroll
@@ -70,9 +99,18 @@ __global__ void count_cuseq_kernel(int *seqlens_ptr, int *cu_seqlens_ptr, int *t
     int igroup = idx * kGroupPerThread + i;
     if (igroup < num_expert) {
       int iseq = seqlens_ptr[igroup];
-      int itile_num = (iseq + kTileM - 1) / kTileM;
+      const int itile_num =
+          kAdaptiveM && tile_m == 40 ? (iseq + 39) / 40 : (iseq + kTileM - 1) / kTileM;
       thread_seqs[i] = iseq;
       thread_tiles[i] = itile_num;
+      // M16 tasks for experts with more than eight rows include a full-width MMA.
+      // Keep each expert's tiles together and dispatch these experts first.
+      if constexpr (kAdaptiveM) {
+        if (tile_m == 16 && iseq > 8) {
+          full_expert[i] = true;
+          thread_tiles[i] *= 512;
+        }
+      }
       tiles_ptr[igroup] = itile_num;
     } else {
       thread_seqs[i] = 0;
@@ -97,11 +135,21 @@ __global__ void count_cuseq_kernel(int *seqlens_ptr, int *cu_seqlens_ptr, int *t
     int igroup = idx * kGroupPerThread + i;
     if (igroup < num_expert) {
       cu_seqlens_ptr[igroup] = thread_seqs[i];
-      cu_tiles_ptr[igroup] = thread_tiles[i];
+      int tile_offset = thread_tiles[i];
+      if constexpr (kAdaptiveM) {
+        if (tile_m == 16) {
+          tile_offset =
+              full_expert[i] ? tile_offset / 512 : tiles_aggregate / 512 + tile_offset % 512;
+        }
+      }
+      cu_tiles_ptr[igroup] = tile_offset;
     }
   }
   if (idx == 0) {
     cu_seqlens_ptr[num_expert] = seqs_aggregate;
+    if constexpr (kAdaptiveM) {
+      if (tile_m == 16) tiles_aggregate = tiles_aggregate / 512 + tiles_aggregate % 512;
+    }
     cu_tiles_ptr[num_expert] = tiles_aggregate;
   }
 
@@ -111,7 +159,7 @@ __global__ void count_cuseq_kernel(int *seqlens_ptr, int *cu_seqlens_ptr, int *t
 }
 
 // Build row_indices, topk_pos, and optional per-GEMM task maps.
-template <bool kUsePDL = false>
+template <bool kUsePDL = false, bool kAdaptiveM = false>
 __global__ void build_indices_kernel(const int *topk_ids_ptr, int *row_indices_ptr,
                                      int *topk_pos_ptr, int *seqlens_ptr,  // used as counters
                                      const int *cu_seqlens_ptr, const int *cu_tiles_ptr,
@@ -120,7 +168,7 @@ __global__ void build_indices_kernel(const int *topk_ids_ptr, int *row_indices_p
                                      int down_num_tile_n, int gateup_task_map_len,
                                      int down_task_map_len, int total_num_topk, int num_topk,
                                      int num_expert, int num_topk_blocks, int start_expert,
-                                     int end_expert) {
+                                     int end_expert, const int *selected_m) {
   int idx = threadIdx.x + blockDim.x * blockIdx.x;
   if constexpr (kUsePDL) {
     cudaGridDependencySynchronize();
@@ -163,6 +211,12 @@ __global__ void build_indices_kernel(const int *topk_ids_ptr, int *row_indices_p
       topk_pos_ptr[my_token_idx * num_topk + my_topk_j] = pos;
     }
   } else {
+    if constexpr (kAdaptiveM) {
+      if (*selected_m == 40) {
+        gate_up_num_tile_n = 4;
+        down_num_tile_n = 8;
+      }
+    }
     int task_idx = blockIdx.x - num_topk_blocks;
     if (task_idx < num_expert) {
       int igroup = task_idx;
@@ -358,20 +412,21 @@ static cudaLaunchConfig_t make_pdl_config(dim3 grid, dim3 block, size_t smem, cu
 // ---------------------------------------------------------------------------
 // Template dispatcher: selects kTileM based on average tokens per expert
 // ---------------------------------------------------------------------------
-template <int kTileM, bool kUsePDL>
+template <int kTileM, bool kUsePDL, bool kAdaptiveM = false>
 void launch_count_and_build(const int *topk_ids_ptr, int *row_indices_ptr, int *topk_pos_ptr,
                             int *seqlens_ptr, int *cu_seqlens_ptr, int *tiles_ptr,
                             int *cu_tiles_ptr, int4 *gateup_task_map, int4 *down_task_map,
                             int gate_up_num_tile_n, int down_num_tile_n, int gateup_task_map_len,
                             int down_task_map_len, int num_seq, int num_topk, int num_expert,
-                            int start_expert, int end_expert, cudaStream_t stream) {
+                            int start_expert, int end_expert, cudaStream_t stream,
+                            int *selected_m = nullptr) {
   constexpr int kThreadPerBlock = 256;
   constexpr int kGroupPerThread = 2;
   int total_num_topk = num_seq * num_topk;
 
   cudaLaunchAttribute attr[1];
 
-  if (num_seq <= 128) {
+  if (!kAdaptiveM && num_seq <= 128) {
     // Small-batch path: count/prefix-sum/build_indices in a single block,
     // then launch build_two_task_maps separately to fill both task_maps
     // in parallel.  task_map pointers are passed as nullptr to the fused
@@ -411,9 +466,10 @@ void launch_count_and_build(const int *topk_ids_ptr, int *row_indices_ptr, int *
       dim3 block(kThreadPerBlock);
       dim3 grid(1);
       auto cfg = make_pdl_config(grid, block, 0, stream, attr);
-      auto kernel = kernels::count_cuseq_kernel<kThreadPerBlock, kGroupPerThread, kTileM, kUsePDL>;
+      auto kernel = kernels::count_cuseq_kernel<kThreadPerBlock, kGroupPerThread, kTileM, kUsePDL,
+                                                kAdaptiveM>;
       cudaLaunchKernelEx(&cfg, kernel, seqlens_ptr, cu_seqlens_ptr, tiles_ptr, cu_tiles_ptr,
-                         num_expert);
+                         num_expert, selected_m);
     }
 
     // Step 0.3: build row_indices, topk_pos, expert task-map blocks, and
@@ -440,12 +496,13 @@ void launch_count_and_build(const int *topk_ids_ptr, int *row_indices_ptr, int *
       dim3 block(kThreadPerBlock);
       dim3 grid(num_topk_blocks + task_map_blocks);
       auto cfg = make_pdl_config(grid, block, num_expert * sizeof(int), stream, attr);
-      auto kernel = kernels::build_indices_kernel<kUsePDL>;
+      auto kernel = kernels::build_indices_kernel<kUsePDL, kAdaptiveM>;
       cudaLaunchKernelEx(&cfg, kernel, topk_ids_ptr, row_indices_ptr, topk_pos_ptr, seqlens_ptr,
                          (const int *)cu_seqlens_ptr, (const int *)cu_tiles_ptr,
                          (const int *)tiles_ptr, gateup_task_map, down_task_map, gate_up_num_tile_n,
                          down_num_tile_n, gateup_task_map_len, down_task_map_len, total_num_topk,
-                         num_topk, num_expert, num_topk_blocks, start_expert, end_expert);
+                         num_topk, num_expert, num_topk_blocks, start_expert, end_expert,
+                         selected_m);
     }
   }
 }
@@ -498,6 +555,16 @@ void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_p
     default:
       throw std::invalid_argument("Unsupported MoE task tile_m");
   }
+}
+
+void count_and_build_indices_m256_async(const int *topk_ids, int *row_indices, int *topk_pos,
+                                        int *seqlens, int *cu_seqlens, int *tiles, int *cu_tiles,
+                                        void *gateup_map, void *down_map, int gateup_capacity,
+                                        int down_capacity, int *selected_m, cudaStream_t stream) {
+  launch_count_and_build<16, true, true>(topk_ids, row_indices, topk_pos, seqlens, cu_seqlens,
+                                         tiles, cu_tiles, static_cast<int4 *>(gateup_map),
+                                         static_cast<int4 *>(down_map), 2, 16, gateup_capacity,
+                                         down_capacity, 256, 8, 256, 0, 256, stream, selected_m);
 }
 
 }  // namespace fuse_moe_cp_async

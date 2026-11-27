@@ -158,6 +158,16 @@ def main():
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokens", default=",".join(map(str, TOKENS)))
+    parser.add_argument(
+        "--down-pack-k",
+        type=int,
+        choices=(32, 64),
+        default=64,
+        help="K dimension packing for native down weights (default: 64)",
+    )
+    parser.add_argument(
+        "--down-panel-n", type=int, choices=(128,), help="Group K32 down weights by N128 panel"
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=5)
@@ -166,6 +176,8 @@ def main():
     parser.add_argument("--cold-samples", type=int, default=20)
     parser.add_argument("--flush-mib", type=int, default=256)
     args = parser.parse_args()
+    if args.down_panel_n is not None and args.down_pack_k != 32:
+        parser.error("--down-panel-n requires --down-pack-k 32")
     tokens = sorted(set(int(v) for v in args.tokens.split(",")))
     if not tokens or min(tokens) < 1 or max(tokens) > max(TOKENS):
         parser.error("positive token counts up to 1024 required")
@@ -206,6 +218,8 @@ def main():
             "scope": "BF16 input + GPU Top-K IDs/weights -> GPU routing, 2 quantizations, 2 GEMMs, BF16 SiLU/multiply, weighted Top-K reduction; native forward workspace allocation included",
             "excluded": "router/Top-K selection, shared expert, communication, fixture I/O, weight preparation, JIT and warmup",
             "independent_chains": "hpc computes its own first GEMM/activation/second FP8 input; no Humming middle is shared",
+            "down_pack_k": args.down_pack_k,
+            "down_panel_n": args.down_panel_n,
             "reference": "independent original E2M1/E8M0 decode; frozen emulated FP8 g128, FP32 dots/SiLU/sum, BF16 stage boundaries; finite and relative-L2 <0.035",
             "cold": "streaming eviction before one-call graph replay; eviction excluded, cold-cache approximation",
             "topk": "same frozen unique-per-token IDs and FP32 probabilities; router excluded on both sides",
@@ -227,12 +241,15 @@ def main():
         runner, reference_weights, weight_metadata = build_runner(fixture)
         # The full reference decodes original canonical weights itself.
         del reference_weights
+        raw_w13, raw_w2 = (fixture["weights"][name] for name in ("w13", "w2"))
         prepared = {
-            name: prepare_w4a8_weights(
-                fixture["weights"][name]["weight"].cuda(),
-                fixture["weights"][name]["weight_scale"].cuda(),
-            )
-            for name in ("w13", "w2")
+            "w13": prepare_w4a8_weights(raw_w13["weight"].cuda(), raw_w13["weight_scale"].cuda()),
+            "w2": prepare_w4a8_weights(
+                raw_w2["weight"].cuda(),
+                raw_w2["weight_scale"].cuda(),
+                pack_k=args.down_pack_k,
+                panel_n=args.down_panel_n,
+            ),
         }
         result["weight_metadata"] = weight_metadata
         result["hpc_prepared_weights"] = {

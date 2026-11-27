@@ -17,7 +17,7 @@ from hpc.w4a8 import prepare_w4a8_weights
 
 # Once per checkpoint, outside forward and CUDA Graph capture.
 w13 = prepare_w4a8_weights(raw_w13.cuda(), raw_s13.cuda())
-w2 = prepare_w4a8_weights(raw_w2.cuda(), raw_s2.cuda())
+w2 = prepare_w4a8_weights(raw_w2.cuda(), raw_s2.cuda(), pack_k=32)
 # x: BF16 [M,2048]; ids: int32 [M,K]; probabilities: FP32 [M,K].
 y = hpc.fuse_moe_w4a8(x, *w13, *w2, ids, probabilities, output=None)
 ```
@@ -25,7 +25,10 @@ y = hpc.fuse_moe_w4a8(x, *w13, *w2, ids, probabilities, output=None)
 Preparation accepts original E2M1 weights `[E,N,K/2]` and E8M0 group32 scales
 `[E,N,K/32]`. Strict conversion requires each expert's exponent span to be at
 most 11; it does not requantize weights. It returns packed int32
-`[E,K/64,8*N]`, relative uint8 `[E,K/32,N]`, and FP32 `[E]` common scales.
+`[E,K/64,8*N]` by default, relative uint8 `[E,K/32,N]`, and FP32 `[E]` common scales.
+For down weights, `pack_k=32` stores a single int32 tensor of shape
+`[E,K/32,4*N]` with the same byte count. Forward selects the down layout from
+the shape of the prepared tensor, including previously saved K64 tensors.
 For minimum exponent `emin`, relative exponents are `raw_exp - emin + 1`
 and common scales are `2**(emin - 122)`. Pass these scales directly to the
 native operator; no additional scale conversion is required.
@@ -54,6 +57,18 @@ python3 benchmark/fused_moe/w4a8/bench_moe_e2e.py \
 ```
 
 Add `--tokens 1,2,3,4,5,6,7,8` to cover every small-token count.
+
+For N128-major K32 down weights, pass `--down-pack-k 32 --down-panel-n 128`. The model-load equivalent is `prepare_w4a8_weights(w2, s2, pack_k=32, panel_n=128)`. This representation groups the same four-bit weights by output panel and uses the same relative and expert scales. See the per-kernel and full-graph comparisons in [H20_REPORT.md](H20_REPORT.md).
+
+The benchmark defaults to `--down-pack-k 64`. This command selects native K32 down packing for M4 and M16.
+
+```bash
+python3 benchmark/fused_moe/w4a8/bench_moe_e2e.py \
+  --fixture /path/to/canonical-e256.pt --tokens 4,16 --cold \
+  --down-pack-k 32 --output native-moe-k32.json
+```
+
+The JSON protocol records `down_pack_k`. This option applies to native W2.
 
 Keep the original fixture SHA256
 `50823fdf999ff9250137da24f028af68a7eac3c8e4d1c6289e5d79860182f859`.

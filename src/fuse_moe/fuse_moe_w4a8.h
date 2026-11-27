@@ -14,7 +14,7 @@ size_t fuse_moe_w4a8_workspace_size(int num_seq, int top_k);
 bool fuse_moe_w4a8_async(void *output, const void *x, const void *w13, const uint8_t *s13,
                          const float *ss13, const void *w2, const uint8_t *s2, const float *ss2,
                          const int *ids, const float *weights, void *workspace, int num_seq,
-                         int top_k, cudaStream_t stream);
+                         int top_k, cudaStream_t stream, bool w2_k32 = false, bool w2_n128 = false);
 
 }  // namespace fuse_moe
 }  // namespace hpc

@@ -63,33 +63,76 @@ __device__ __forceinline__ void copy_weight_16(void *destination, const void *so
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(shared), "l"(source) : "memory");
 }
 
-// Global W: int32[E,K/64,8*N], relative: uint8[E,K/32,N]. n_base and
-// k_base are element coordinates. Tile N/K have no tails in the H20 contract.
+// One contiguous K32 slab of packed W2, starting at output column n_base.
+__device__ __forceinline__ const int32_t *dense_weight_slab(const int32_t *weight, int expert,
+                                                            int n_base, int k32, int n, int k) {
+  const int64_t row = static_cast<int64_t>(expert) * (k / 32) + k32;
+  return weight + (row * n + n_base) * 4;
+}
+
+// One K32 slice from the contiguous K dimension of an N128 weight panel.
+__device__ __forceinline__ const int32_t *n128_weight_slab(const int32_t *weight, int expert,
+                                                           int n_base, int k32, int n, int k) {
+  const int panel = expert * (n / 128) + n_base / 128;
+  return weight + (panel * (k / 32) + k32) * 512 + (n_base % 128) * 4;
+}
+
+// n_base and k_base are element coordinates. Tile N/K have no tails.
 // Paired gate/up uses n_base=tile_n*TileN/2 and virtual [gate(TileN/2),up(TileN/2)];
 // only global loads are remapped. Shared layout and local decode are unchanged.
-// Shared W: [2][TileN/64][128][uint4]. Relative physical layout is
-// [E,K128,N64,warp4,lane_group8,K32_4,rowpair2]; shared keeps one K128 tile.
+// Shared W: [2][TileN/64][128][uint4] for K64, [4][TileN/64][128][uint2] for K32.
+// Shared relative keeps one K128 tile in [N64,warp4,lane_group8,K32_4,rowpair2].
 // The caller commits/waits cp.async together with its activation/AS stage.
-template <class Config, bool kPairedGateUp = false>
+template <class Config, bool kPairedGateUp = false, bool kW2K32 = false, bool kN128Weights = false>
 __device__ __forceinline__ void issue_weight_stage(uint8_t *shared_weight, uint8_t *shared_relative,
                                                    const int32_t *weight, const uint8_t *relative,
                                                    int expert, int n_base, int k_base, int n, int k,
                                                    int thread) {
   static_assert(!kPairedGateUp || Config::kTileN == 256 || Config::kTileN == 512);
-  const int local_thread = thread % 128;
-  const int warpgroup = thread / 128;
+  static_assert(!kW2K32 || !kPairedGateUp);
+  static_assert(!kN128Weights || kW2K32);
+  if constexpr (kN128Weights && Config::kTileN >= 128) {
+    constexpr int bytes = 128 * Config::kTileK / 2;
 #pragma unroll
-  for (int plane = 0; plane < 2; ++plane) {
+    for (int panel = 0; panel < Config::kTileN / 128; ++panel) {
+      const auto *source =
+          n128_weight_slab(weight, expert, n_base + panel * 128, k_base / 32, n, k);
 #pragma unroll
-    for (int panel = 0; panel < Config::kPanelsPerWarpGroup; ++panel) {
-      const int tile = warpgroup + panel * Config::kWarpGroups;
-      const int64_t row = static_cast<int64_t>(expert) * (k / 64) + k_base / 64 + plane;
-      int column = tile * 64;
-      if constexpr (kPairedGateUp)
-        column = (tile % (Config::kTileN / 128)) * 64 + (tile / (Config::kTileN / 128)) * 512;
-      const auto *source = weight + row * (n * 8) + (n_base + column) * 8 + local_thread * 4;
-      const int offset = ((plane * (Config::kTileN / 64) + tile) * 128 + local_thread) * 16;
-      copy_weight_16(shared_weight + offset, source);
+      for (int unit = thread; unit < bytes / 16; unit += Config::kThreads) {
+        copy_weight_16(shared_weight + panel * bytes + unit * 16, source + unit * 4);
+      }
+    }
+  } else if constexpr (kW2K32) {
+    constexpr int kSliceCopies = Config::kPackedStageBytes / (4 * 16);
+    constexpr int kSlicesPerCopy = Config::kThreads / kSliceCopies;
+    static_assert(Config::kThreads % kSliceCopies == 0 && 4 % kSlicesPerCopy == 0);
+    const int thread_slice = kSlicesPerCopy == 1 ? 0 : thread / kSliceCopies;
+    const int thread_offset = kSlicesPerCopy == 1 ? thread : thread % kSliceCopies;
+#pragma unroll
+    for (int copy = 0; copy < 4 / kSlicesPerCopy; ++copy) {
+      const int slice = copy * kSlicesPerCopy + thread_slice;
+      const auto *source =
+          kN128Weights ? n128_weight_slab(weight, expert, n_base, k_base / 32 + slice, n, k)
+                       : dense_weight_slab(weight, expert, n_base, k_base / 32 + slice, n, k);
+      copy_weight_16(shared_weight + (copy * Config::kThreads + thread) * 16,
+                     source + thread_offset * 4);
+    }
+  } else {
+    const int local_thread = thread % 128;
+    const int warpgroup = thread / 128;
+#pragma unroll
+    for (int plane = 0; plane < 2; ++plane) {
+#pragma unroll
+      for (int panel = 0; panel < Config::kPanelsPerWarpGroup; ++panel) {
+        const int tile = warpgroup + panel * Config::kWarpGroups;
+        const int64_t row = static_cast<int64_t>(expert) * (k / 64) + k_base / 64 + plane;
+        int column = tile * 64;
+        if constexpr (kPairedGateUp)
+          column = (tile % (Config::kTileN / 128)) * 64 + (tile / (Config::kTileN / 128)) * 512;
+        const auto *source = weight + row * (n * 8) + (n_base + column) * 8 + local_thread * 4;
+        const int offset = ((plane * (Config::kTileN / 64) + tile) * 128 + local_thread) * 16;
+        copy_weight_16(shared_weight + offset, source);
+      }
     }
   }
 #pragma unroll
@@ -125,15 +168,24 @@ __device__ __forceinline__ uint2 decode_fp4x8(uint32_t packed, uint32_t exponent
 // One logical N64 panel for the calling warpgroup, across the complete K128.
 // Fragment shape is (16,1,4), so each K32 slice is a rank-2 MMA A operand.
 // kPanel is the compile-time fragment repetition, not the physical N64 index.
-template <class Config, int kPanel, bool kCached = false, class Fragment>
+struct IgnoreSlice {
+  template <class Index>
+  __device__ __forceinline__ void operator()(Index) const {}
+};
+
+template <class Config, int kPanel, bool kCached = false, bool kW2K32 = false,
+          bool kN128Weights = false, class Fragment, class OnSlice = IgnoreSlice>
 __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight,
                                                     const uint8_t *shared_relative,
                                                     Fragment &fragment, int thread,
-                                                    const uint32_t *cached = nullptr) {
+                                                    const uint32_t *cached = nullptr,
+                                                    OnSlice on_slice = {}) {
   static_assert(kPanel >= 0 && kPanel < Config::kPanelsPerWarpGroup);
   auto registers = cute::recast<uint32_t>(fragment);
-  const int local_thread = thread % 128;
-  const int tile = thread / 128 + kPanel * Config::kWarpGroups;
+  constexpr bool kSingleGroup =
+      kW2K32 && Config::kTileM == 8 && Config::kThreads == 128 && Config::kTileN == 128;
+  const int local_thread = kSingleGroup ? thread : thread % 128;
+  const int tile = kSingleGroup ? kPanel : thread / 128 + kPanel * Config::kWarpGroups;
   const int scale_pair = (local_thread / 32) * 8 + (local_thread % 32) / 4;
   const uint32_t scale_address = static_cast<uint32_t>(
       __cvta_generic_to_shared(shared_relative + tile * 256 + scale_pair * 8));
@@ -144,19 +196,30 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
                  : "r"(scale_address)
                  : "memory");
   }
-#pragma unroll
-  for (int plane = 0; plane < 2; ++plane) {
-    uint4 packed;
+  cute::for_each(cute::make_seq<2>{}, [&](auto plane_tag) {
+    constexpr int plane = decltype(plane_tag)::value;
+    [[maybe_unused]] uint4 packed;
     if constexpr (kCached)
       packed = {cached[plane * 4], cached[plane * 4 + 1], cached[plane * 4 + 2],
                 cached[plane * 4 + 3]};
-    else
+    else if constexpr (!kW2K32)
       packed = reinterpret_cast<const uint4 *>(
           shared_weight)[(plane * (Config::kTileN / 64) + tile) * 128 + local_thread];
-    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const int ik = plane * 2 + half;
+    cute::for_each(cute::make_seq<2>{}, [&](auto half_tag) {
+      constexpr int half = decltype(half_tag)::value;
+      constexpr int ik = plane * 2 + half;
+      const uint2 word_pair = [&] {
+        if constexpr (kW2K32 && !kCached) {
+          const int block = kN128Weights && Config::kTileN > 128
+                                ? (tile / 2) * 8 + ik * 2 + tile % 2
+                                : ik * (Config::kTileN / 64) + tile;
+          return reinterpret_cast<const uint2 *>(shared_weight)[block * 128 + local_thread];
+        } else if constexpr (half == 0) {
+          return uint2{packed.x, packed.y};
+        } else {
+          return uint2{packed.z, packed.w};
+        }
+      }();
       uint32_t scales;
       if constexpr (Config::kTileM == 40) {
         scales = ((plane == 0 ? scale_words.x : scale_words.y) >> (half * 16)) & 0xffffu;
@@ -169,14 +232,15 @@ __device__ __forceinline__ void decode_weight_panel(const uint8_t *shared_weight
                      : "memory");
         scales = scale_pair_value;
       }
-      const uint2 first = decode_fp4x8(words[half * 2], scales & 255u);
-      const uint2 second = decode_fp4x8(words[half * 2 + 1], scales >> 8);
+      const uint2 first = decode_fp4x8(word_pair.x, scales & 255u);
+      const uint2 second = decode_fp4x8(word_pair.y, scales >> 8);
       registers(0, 0, ik) = first.x;
       registers(1, 0, ik) = second.x;
       registers(2, 0, ik) = first.y;
       registers(3, 0, ik) = second.y;
-    }
-  }
+      on_slice(cute::Int<ik>{});
+    });
+  });
 }
 
 }  // namespace w4a8_detail

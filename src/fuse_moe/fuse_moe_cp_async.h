@@ -21,6 +21,13 @@ void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_p
                                    int down_task_map_len, int num_seq, int num_topk, int num_expert,
                                    int eprank, int tile_m, cudaStream_t stream);
 
+// M256 Top-8 local E256 experiment. The GPU chooses M16 or M40 and builds both
+// projections' task maps for that height. Capacities cover either plan.
+void count_and_build_indices_m256_async(const int *topk_ids, int *row_indices, int *topk_pos,
+                                        int *seqlens, int *cu_seqlens, int *tiles, int *cu_tiles,
+                                        void *gateup_map, void *down_map, int gateup_capacity,
+                                        int down_capacity, int *selected_m, cudaStream_t stream);
+
 // Full fused MoE forward pass using cp.async-based group GEMM kernels.
 void fuse_moe_cp_async(void *output_ptr, const void *input_ptr, void *gate_up_output_ptr,
                        const void *gate_up_weight_ptr, const void *gate_up_scale_ptr,

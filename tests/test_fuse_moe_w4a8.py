@@ -138,6 +138,18 @@ def test_w4a8_moe_original_mxfp4_reference(moe_case, m, top_k):
 
 
 @requires_sm90
+def test_w4a8_moe_down_weight_layouts_match(moe_case):
+    _, raw = moe_case()
+    w2_k32 = prepare_w4a8_weights(*raw["w2"], pack_k=32)
+    for m, top_k in ((1, 8), (2, 8), (4, 8), (16, 8), (17, 2), (65, 8), (1024, 8)):
+        arguments, _ = moe_case(m, top_k)
+        w2_k64 = arguments[4:7]
+        assert w2_k32[0].numel() == w2_k64[0].numel()
+        actual = hpc.fuse_moe_w4a8(*arguments[:4], *w2_k32, *arguments[7:])
+        assert torch.equal(actual, hpc.fuse_moe_w4a8(*arguments))
+
+
+@requires_sm90
 def test_w4a8_moe_default_allocation_and_zero_input(moe_case):
     arguments, _ = moe_case(4, 8, zero=True)
     actual = hpc.fuse_moe_w4a8(*arguments)
@@ -212,7 +224,7 @@ def test_w4a8_moe_graph_updates_routes_and_reuses_output(moe_case, m, top_k):
 
 
 @requires_sm90
-@pytest.mark.parametrize("m,top_k", [(1, 8), (2, 4), (2, 8), (8, 1)])
+@pytest.mark.parametrize("m,top_k", [(1, 8), (2, 4), (2, 8), (8, 1), (256, 8)])
 def test_w4a8_moe_graph_ignores_invalid_expert_weights(moe_case, m, top_k):
     arguments, raw = moe_case(m, top_k)
     ids, weights = arguments[-2:]

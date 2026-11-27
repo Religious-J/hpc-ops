@@ -38,7 +38,8 @@ def test_prepare_mxfp4_rejects_bad_exponents_and_requantization():
 
 
 @pytest.mark.parametrize("n,k", [(64, 128), (128, 256)])
-def test_prepare_w4a8_packed_operand_coordinates(n, k):
+@pytest.mark.parametrize("pack_k", [32, 64])
+def test_prepare_w4a8_packed_operand_coordinates(n, k, pack_k):
     generator = torch.Generator().manual_seed(431)
     raw = torch.randint(256, (2, n, k // 2), dtype=torch.uint8, generator=generator)
     # Force every FP4 code, including positive/negative zero, into the fixture.
@@ -46,8 +47,8 @@ def test_prepare_w4a8_packed_operand_coordinates(n, k):
     minimum = torch.tensor([0, 243], dtype=torch.int16)
     exponents = torch.arange(n * (k // 32)).reshape(1, n, k // 32) % 12
     exponents = (exponents + minimum[:, None, None]).to(torch.uint8)
-    packed, relative, common = prepare_w4a8_weights(raw, exponents)
-    assert packed.shape == (2, k // 64, n * 8) and packed.dtype == torch.int32
+    packed, relative, common = prepare_w4a8_weights(raw, exponents, pack_k=pack_k)
+    assert packed.shape == (2, k // pack_k, n * pack_k // 8) and packed.dtype == torch.int32
     assert relative.shape == (2, k // 32, n) and relative.dtype == torch.uint8
     assert common.shape == (2,) and common.dtype == torch.float32
     assert all(t.device == raw.device and t.is_contiguous() for t in (packed, relative, common))
@@ -64,7 +65,13 @@ def test_prepare_w4a8_packed_operand_coordinates(n, k):
                 for thread in range(128):
                     thread_offset = (thread % 4) * 256 + (thread // 4) % 8 + (thread // 32) * 16
                     for slot in range(4):
-                        word = words[expert][k64][n64 * 512 + thread * 4 + slot] & 0xFFFFFFFF
+                        if pack_k == 64:
+                            word = words[expert][k64][n64 * 512 + thread * 4 + slot]
+                        else:
+                            word = words[expert][2 * k64 + slot // 2][
+                                n64 * 256 + thread * 2 + slot % 2
+                            ]
+                        word &= 0xFFFFFFFF
                         for value in range(8):
                             fragment_index = value % 4 + (slot % 2) * 4 + (value // 4) * 8
                             offset = thread_offset + (fragment_index % 4) * 64
@@ -90,3 +97,23 @@ def test_prepare_w4a8_packed_operand_coordinates(n, k):
             group = k128 * 4 + slab
             expected = source_scales[expert][row][group] - int(minimum[expert]) + 1
             assert actual == expected, (expert, row, group)
+
+
+def test_n128_panel_order_matches_k32():
+    raw = torch.randint(0, 256, (2, 256, 128), dtype=torch.uint8)
+    exponents = torch.randint(118, 123, (2, 256, 8), dtype=torch.uint8)
+    ordinary = prepare_w4a8_weights(raw, exponents, pack_k=32)
+    panel = prepare_w4a8_weights(raw, exponents, pack_k=32, panel_n=128)
+    expected = ordinary[0].reshape(2, 8, 2, 512).transpose(1, 2)
+    assert panel[0].shape == (2, 2, 8, 512)
+    assert panel[0].is_contiguous() and torch.equal(panel[0], expected)
+    assert torch.equal(panel[1], ordinary[1]) and torch.equal(panel[2], ordinary[2])
+
+
+def test_n128_panel_requires_k32_and_aligned_output_width():
+    raw = torch.zeros((1, 64, 64), dtype=torch.uint8)
+    scales = torch.full((1, 64, 4), 119, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="pack_k=32"):
+        prepare_w4a8_weights(raw, scales, panel_n=128)
+    with pytest.raises(ValueError, match="divisible by 128"):
+        prepare_w4a8_weights(raw, scales, pack_k=32, panel_n=128)

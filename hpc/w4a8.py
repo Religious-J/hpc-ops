@@ -14,6 +14,8 @@ CPU. They are preparation utilities, not CUDA-graph-safe forward operators.
 Prepare weights once after loading; forward builds routing metadata on the GPU.
 """
 
+from typing import Optional
+
 import torch
 
 
@@ -89,10 +91,12 @@ def prepare_mxfp4_w4a8(
     return packed, relative_exp.contiguous(), expert_scale.contiguous()
 
 
-def _pack_w4a8_operands(raw: torch.Tensor, relative: torch.Tensor):
+def _pack_w4a8_operands(
+    raw: torch.Tensor, relative: torch.Tensor, pack_k: int = 64, panel_n: Optional[int] = None
+):
     """Pack validated uint8 [E,N,K/2] and [E,N,K/32], outside inference.
 
-    Returns int32 [E,K/64,8*N] and opaque uint8 [E,K/32,N]. Weights remain
+    Returns packed int32 weights and opaque uint8 [E,K/32,N] scales. Weights remain
     four bits each; no tensor-wide FP8/FP16 dequantization is performed.
     """
     e, n, half_k = raw.shape
@@ -112,9 +116,19 @@ def _pack_w4a8_operands(raw: torch.Tensor, relative: torch.Tensor):
         upper = (lane_bytes[..., 2 + i // 2] >> ((i % 2) * 4)) & 0x08
         interleaved[..., i] |= lower | (upper << 4)
     words = interleaved.contiguous().view(torch.int32).squeeze(-1)
-    # [E,N64,K32,thread,channel-pair] -> [E,K64,N64,thread,K32-pair,channel-pair].
-    packed = words.reshape(e, n // 64, k // 64, 2, 128, 2)
-    packed = packed.permute(0, 2, 1, 4, 3, 5).contiguous().reshape(e, k // 64, n * 8)
+    if panel_n == 128:
+        # [E,N128,K32,N64-within-panel,lane,channel-pair].
+        if n % 128:
+            raise ValueError("panel_n=128 requires output width divisible by 128")
+        packed = words.reshape(e, n // 128, 2, k // 32, 128, 2)
+        packed = packed.permute(0, 1, 3, 2, 4, 5).contiguous().reshape(e, n // 128, k // 32, 512)
+    elif pack_k == 32:
+        # [E,K32,N64,thread,channel-pair], with a contiguous 1 KiB per N64 panel.
+        packed = words.permute(0, 2, 1, 3, 4).contiguous().reshape(e, k // 32, n * 4)
+    else:
+        # [E,K64,N64,thread,K32-pair,channel-pair].
+        packed = words.reshape(e, n // 64, k // 64, 2, 128, 2)
+        packed = packed.permute(0, 2, 1, 4, 3, 5).contiguous().reshape(e, k // 64, n * 8)
     # Physical scales: [E,K128,N64,warp4,lane_group8,K32_4,rowpair2].
     # One aligned 8B vector holds all four K32 scales for an RS row pair.
     # Warp-major pairs give each warp eight consecutive vectors.
@@ -123,14 +137,26 @@ def _pack_w4a8_operands(raw: torch.Tensor, relative: torch.Tensor):
     return packed, scales
 
 
-def prepare_w4a8_weights(weight_packed: torch.Tensor, weight_scale: torch.Tensor):
+def prepare_w4a8_weights(
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    pack_k: int = 64,
+    panel_n: Optional[int] = None,
+):
     """Prepare strict MXFP4 weights for the native H20 W4A8 MoE, offline.
 
     Inputs are canonical uint8 [E,N,K/2] and E8M0 [E,N,K/32]. Returns
-    packed int32 [E,K/64,8*N], relative uint8 [E,K/32,N], and FP32 [E]
-    common scales. The layout is private to the native RS WGMMA kernel.
+    packed int32 [E,K/pack_k,N*pack_k/8], relative uint8 [E,K/32,N], and
+    FP32 [E] common scales. The default pack_k=64 works for both projections.
+    Down weights also support pack_k=32. With panel_n=128, the weight is
+    int32 [E,N/128,K/32,512]. All three layouts have the same byte count and scales.
     CUDA inputs synchronize during validation; never call during graph capture.
     """
+    if pack_k not in (32, 64):
+        raise ValueError("pack_k must be 32 or 64")
+    if panel_n is not None and (panel_n != 128 or pack_k != 32):
+        raise ValueError("panel_n=128 requires pack_k=32")
     raw, relative, common = prepare_mxfp4_w4a8(weight_packed, weight_scale)
-    packed, relative = _pack_w4a8_operands(raw, relative)
+    packed, relative = _pack_w4a8_operands(raw, relative, pack_k, panel_n)
     return packed, relative, common
