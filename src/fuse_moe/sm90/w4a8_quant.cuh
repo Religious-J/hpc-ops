@@ -68,7 +68,7 @@ __device__ __forceinline__ void quantize_paired_gateup(const SharedC &c, __nv_fp
                                                        int valid_rows, int tile_n,
                                                        int intermediate_size, float swiglu_limit) {
   static_assert((kTaskM == 8 || kTaskM == 16 || kTaskM == 40 || kTaskM == 48) &&
-                (kTileN == 256 || kTileN == 512));
+                (kTileN == 256 || kTileN == 512) );
   constexpr int kHalfN = kTileN / 2;
   constexpr int kGroupsPerTile = kTileN / 256;
   constexpr int kLanes = 128 / kValues;
@@ -97,10 +97,11 @@ constexpr int kEarlySwiGluMaxRows = 8;
 constexpr int kEarlySwiGluMaxWidth = 1024;
 
 // The scale layout is row-major [rows,width/128], matching the native W4A8 GEMM.
-template <bool kActivate, bool kReset = false, bool kEarlyActivationPdl = false>
+template <bool kActivate, bool kReset = false, bool kEarlyActivationPdl = false, int kSplitK = 1>
 __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *output, float *scales,
                                   int width, int groups, cutlass::FastDivmod groups_per_row,
-                                  int *reset_seqlens, int num_experts, float swiglu_limit) {
+                                  int *reset_seqlens, int num_experts, float swiglu_limit,
+                                  __nv_bfloat16 *zero_output = nullptr) {
   static_assert(!kEarlyActivationPdl || kActivate);
   static_assert(!kReset || !kActivate);
   constexpr int kValues = kReset ? kResetValuesPerLane : 4;
@@ -127,6 +128,9 @@ __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *out
       // The input is 16-byte aligned and the FP8 workspace is 256-byte aligned.
       // Each group starts on a row-aligned 128-value boundary.
       const int64_t offset = static_cast<int64_t>(group) * kQuantGroupSize + lane * kValues;
+      if (zero_output != nullptr) {
+        *reinterpret_cast<uint4 *>(zero_output + offset) = make_uint4(0, 0, 0, 0);
+      }
       quantize_w4a8_group(to<float>(load<__nv_bfloat162, kValues / 2>(input + offset)),
                           output + offset, scales + group);
     } else {
@@ -137,7 +141,21 @@ __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *out
       const auto *source = input + row_offset * (kActivate ? 2 : 1) + column;
       auto values = to<float>(load<__nv_bfloat162, kValues / 2>(source));
       if constexpr (kActivate) {
-        const auto up = to<float>(load<__nv_bfloat162, kValues / 2>(source + width));
+        auto up = to<float>(load<__nv_bfloat162, kValues / 2>(source + width));
+        if constexpr (kSplitK > 1) {
+          const int64_t slice_stride = static_cast<int64_t>(groups) * kQuantGroupSize * 2;
+#pragma unroll
+          for (int s = 1; s < kSplitK; ++s) {
+            const auto *s_ptr = source + s * slice_stride;
+            const auto g_part = to<float>(load<__nv_bfloat162, kValues / 2>(s_ptr));
+            const auto u_part = to<float>(load<__nv_bfloat162, kValues / 2>(s_ptr + width));
+#pragma unroll
+            for (int i = 0; i < kValues; ++i) {
+              values[i] += g_part[i];
+              up[i] += u_part[i];
+            }
+          }
+        }
         apply_swiglu_bf16(values, up, swiglu_limit);
       }
 
@@ -155,7 +173,8 @@ __global__ void w4a8_quant_kernel(const __nv_bfloat16 *input, __nv_fp8_e4m3 *out
 template <bool kActivate>
 inline bool w4a8_quantize_async(const void *input, void *output, float *scales, int rows, int width,
                                 cudaStream_t stream, int *reset_seqlens, int num_experts,
-                                float swiglu_limit = 0.0f) {
+                                float swiglu_limit = 0.0f, void *zero_output = nullptr,
+                                int split_k = 1) {
   if (rows == 0) return true;
   const int groups = rows * (width / w4a8_kernels::kQuantGroupSize);
   const dim3 grid(static_cast<unsigned int>((groups + 3) / 4));
@@ -174,10 +193,16 @@ inline bool w4a8_quantize_async(const void *input, void *output, float *scales, 
     config.numAttrs = 1;
     const bool early_dispatch =
         rows <= w4a8_kernels::kEarlySwiGluMaxRows && width <= w4a8_kernels::kEarlySwiGluMaxWidth;
-    auto kernel = early_dispatch ? w4a8_kernels::w4a8_quant_kernel<true, false, true>
-                                 : w4a8_kernels::w4a8_quant_kernel<true>;
-    return cudaLaunchKernelEx(&config, kernel, source, destination, scales, width, groups,
-                              groups_per_row, nullptr, 0, swiglu_limit) == cudaSuccess;
+    auto launch_q = [&](auto k) {
+      return cudaLaunchKernelEx(&config, k, source, destination, scales, width, groups,
+                                groups_per_row, nullptr, 0, swiglu_limit, nullptr) == cudaSuccess;
+    };
+    if (split_k == 4) {
+      return launch_q(early_dispatch ? w4a8_kernels::w4a8_quant_kernel<true, false, true, 4>
+                                     : w4a8_kernels::w4a8_quant_kernel<true, false, false, 4>);
+    }
+    return launch_q(early_dispatch ? w4a8_kernels::w4a8_quant_kernel<true, false, true, 1>
+                                   : w4a8_kernels::w4a8_quant_kernel<true, false, false, 1>);
   } else if (reset_seqlens != nullptr) {
     constexpr int kGroupsPerBlock = w4a8_kernels::kQuantThreads *
                                     w4a8_kernels::kResetValuesPerLane /
@@ -187,7 +212,8 @@ inline bool w4a8_quantize_async(const void *input, void *output, float *scales, 
     w4a8_kernels::w4a8_quant_kernel<false, true>
         <<<reset_grid, w4a8_kernels::kQuantThreads, 0, stream>>>(source, destination, scales, width,
                                                                  groups, groups_per_row,
-                                                                 reset_seqlens, num_experts, 0.0f);
+                                                                 reset_seqlens, num_experts, 0.0f,
+                                                                 static_cast<__nv_bfloat16 *>(zero_output));
   } else {
     w4a8_kernels::w4a8_quant_kernel<false><<<grid, w4a8_kernels::kQuantThreads, 0, stream>>>(
         source, destination, scales, width, groups, groups_per_row, nullptr, 0, 0.0f);

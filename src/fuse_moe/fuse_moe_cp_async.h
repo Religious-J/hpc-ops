@@ -21,6 +21,15 @@ void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_p
                                    int down_task_map_len, int num_seq, int num_topk, int num_expert,
                                    int eprank, int tile_m, cudaStream_t stream);
 
+void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_ptr,
+                                   void *topk_pos_ptr, void *seqlens_ptr, void *cu_seqlens_ptr,
+                                   void *tiles_ptr, void *cu_tiles_ptr, void *gateup_task_map_ptr,
+                                   void *down_task_map_ptr, int gate_up_num_tile_n,
+                                   int down_num_tile_n, int gateup_task_map_len,
+                                   int down_task_map_len, int num_seq, int num_topk, int num_expert,
+                                   int eprank, int tile_m, cudaStream_t stream,
+                                   const float *topk_scale_ptr, float *routed_weights_ptr);
+
 // Full fused MoE forward pass using cp.async-based group GEMM kernels.
 void fuse_moe_cp_async(void *output_ptr, const void *input_ptr, void *gate_up_output_ptr,
                        const void *gate_up_weight_ptr, const void *gate_up_scale_ptr,

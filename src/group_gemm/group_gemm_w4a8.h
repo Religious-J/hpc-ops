@@ -80,7 +80,8 @@ bool group_gemm_w4a8_scatter_async(
     const float *common_scale, const int *row_indices, const int *seqlens, const int *cu_seqlens,
     const void *task_map, int task_map_len, int source_rows, int output_rows, int n, int k,
     cudaStream_t stream, float *output_scale, float swiglu_limit, const W4A8GemmPlan &plan,
-    const int *selected_tile_count = nullptr, bool separate_gate_count = false);
+    const int *selected_tile_count = nullptr, bool separate_gate_count = false,
+    int split_k = 1);
 
 // Down uses grouped input and writes grouped BF16 [output_rows,N].
 bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *x_scale,
@@ -89,7 +90,9 @@ bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *
                                       const int *cu_seqlens, const void *task_map, int task_map_len,
                                       int source_rows, int output_rows, int n, int k,
                                       cudaStream_t stream, const W4A8GemmPlan &plan,
-                                      const int *selected_tile_count = nullptr);
+                                      const int *selected_tile_count = nullptr,
+                                      const int *row_indices = nullptr,
+                                      const float *routed_weights = nullptr);
 
 }  // namespace group_gemm_cp_async
 }  // namespace hpc

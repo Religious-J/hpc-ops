@@ -42,8 +42,9 @@ static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4
   const auto down_input_scale = reserve(rows * (intermediate / 128) * sizeof(float));
   const auto element_bytes = x.element_size();
   const auto gate_up_output =
-      reserve(plan.gate_up.fuse_gate_up_quant ? 0 : rows * (2 * intermediate) * element_bytes);
-  const auto down_output = reserve(rows * hidden * element_bytes);
+      reserve(plan.gate_up.fuse_gate_up_quant ? 0 : static_cast<int64_t>(plan.gate_up_split_k) * rows * (2 * intermediate) * element_bytes);
+  const auto down_output = reserve(plan.fuse_down_reduce ? 0 : rows * hidden * element_bytes);
+  const auto routed_weights = reserve(plan.fuse_down_reduce ? rows * sizeof(float) : 0);
   const auto row_indices = reserve(rows * sizeof(int));
   const auto topk_pos = reserve(rows * sizeof(int));
   const auto seqlens = reserve(experts * sizeof(int));
@@ -60,7 +61,8 @@ static torch::Tensor allocate_w4a8_workspace(const W4A8MoeShape &shape, const W4
   workspace.down_input = base + down_input;
   workspace.down_input_scale = reinterpret_cast<float *>(base + down_input_scale);
   workspace.gate_up_output = plan.gate_up.fuse_gate_up_quant ? nullptr : base + gate_up_output;
-  workspace.down_output = base + down_output;
+  workspace.down_output = plan.fuse_down_reduce ? nullptr : base + down_output;
+  workspace.routed_weights = plan.fuse_down_reduce ? reinterpret_cast<float *>(base + routed_weights) : nullptr;
   workspace.row_indices = reinterpret_cast<int *>(base + row_indices);
   workspace.topk_pos = reinterpret_cast<int *>(base + topk_pos);
   workspace.seqlens = reinterpret_cast<int *>(base + seqlens);

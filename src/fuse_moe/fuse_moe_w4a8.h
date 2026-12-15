@@ -27,6 +27,8 @@ struct W4A8MoePlan {
   int down_num_tile_n;
   int gate_up_task_map_len;
   int down_task_map_len;
+  bool fuse_down_reduce;
+  int gate_up_split_k;
 };
 
 // Views into per-call scratch storage owned by the entry point.
@@ -45,6 +47,7 @@ struct W4A8MoeWorkspace {
   int *cu_tiles;
   void *gate_up_task_map;
   void *down_task_map;
+  float *routed_weights;
 };
 
 W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape);

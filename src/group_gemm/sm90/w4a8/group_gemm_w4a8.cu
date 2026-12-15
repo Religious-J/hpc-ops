@@ -41,8 +41,22 @@ static Tile select_tile(int rows, bool gate_up, int input_rows, KernelProfile pr
     if (rows <= 4096) return Tile::kDownM16;
     return Tile::kDownM40;
   }
+  // In this measured H800 Top-8 range, M48 reduces W13 work across expert tails.
+  constexpr int kH800M48MinTokens = 1024;
+  constexpr int kH800M48MaxTokens = 1664;
+  if (profile == KernelProfile::kShortIntermediate && input_rows >= kH800M48MinTokens &&
+      input_rows <= kH800M48MaxTokens && rows == 8 * input_rows && get_sm_count() == 132) {
+    return Tile::kGateM48;
+  }
   if (rows > 4096) return Tile::kGateM40;
   if (rows > 512) return Tile::kGateM16;
+  // On 132-SM Hopper, N64 gives sparse 2-3 token Top-8 routes more CTAs.
+  // At 16 tokens, N128 is faster on H800 even with a separate SwiGLU kernel.
+  if (profile == KernelProfile::kShortIntermediate &&
+      ((input_rows >= 2 && input_rows <= 3) || input_rows == 16) &&
+      rows == 8 * input_rows && get_sm_count() == 132) {
+    return input_rows == 16 ? Tile::kGateM8N128 : Tile::kGateM8N64;
+  }
   if (rows <= 8) return Tile::kGateM8N64;
   if (rows <= 88) return Tile::kGateM8N128;
   if (profile == KernelProfile::kTwelveScales) {
@@ -113,11 +127,13 @@ static bool launch_group_gemm_w4a8(
     const float *common_scale, const int *row_indices, const int *seqlens, const int *cu_seqlens,
     const void *task_map, int task_map_len, int source_rows, int output_rows, int n, int k,
     cudaStream_t stream, float *output_scale, float swiglu_limit, bool gate_up,
-    const W4A8GemmPlan &plan, const int *selected_tile_count, bool separate_gate_count = false) {
+    const W4A8GemmPlan &plan, const int *selected_tile_count, bool separate_gate_count = false,
+    const float *routed_weights = nullptr, int split_k = 1) {
   using namespace cute;  // NOLINT
   if (output_rows == 0) return true;
   if (!valid_gemm_shape(output_rows, n, k, gate_up) || source_rows <= 0 || task_map == nullptr ||
-      task_map_len <= 0 || common_scale == nullptr || (gate_up && row_indices == nullptr) ||
+      task_map_len <= 0 || common_scale == nullptr ||
+      ((gate_up || routed_weights != nullptr) && row_indices == nullptr) ||
       (output_scale != nullptr) != plan.fuse_gate_up_quant)
     return false;
   const auto profile = projection_profile(gate_up, n, k);
@@ -141,7 +157,11 @@ static bool launch_group_gemm_w4a8(
     if constexpr (kGather && kM == 8 && kN == 128) {
       const int sm_count = get_sm_count();
       if (tune_short_intermediate && task_map_len > sm_count * 2) {
-        auto kernel = kernels::group_gemm_w4a8_w13_tail_n64_kernel;
+        // Use warp-local activation gather only for N64 work selected by the route map.
+        const bool warp_gather_split =
+            sm_count == 132 && source_rows >= 5 && source_rows <= 11 && output_rows == 8 * source_rows;
+        auto kernel = warp_gather_split ? kernels::group_gemm_w4a8_w13_tail_n64_kernel<true>
+                                        : kernels::group_gemm_w4a8_w13_tail_n64_kernel<>;
         int resident_ctas = 0;
         constexpr int kShared = kernels::kAdaptiveSharedBytes;
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared) ==
@@ -185,7 +205,7 @@ static bool launch_group_gemm_w4a8(
       const int full_grid = get_sm_count() * multiplier;
       constexpr int kIndependentDownMinRows = 65536;
       const bool independent_tiles = tune_short_intermediate && kM >= 40 &&
-                                     (kGather || output_rows >= kIndependentDownMinRows);
+                                     (kGather || (output_rows >= kIndependentDownMinRows && routed_weights == nullptr));
       const int blocks = independent_tiles || task_map_len < full_grid ? task_map_len : full_grid;
       constexpr bool kNarrowGate = kGather && kM == 8 && kN == 256 && kStages == kThreeStageGateUp;
       constexpr bool kLargeAdaptive =
@@ -228,22 +248,45 @@ static bool launch_group_gemm_w4a8(
       if constexpr (!kGather && kM == 8 && kN == 128 &&
                     Profile == KernelProfile::kShortIntermediatePaired) {
         const int sm_count = get_sm_count();
-        if (output_rows <= sm_count && task_map_len > 2 * sm_count) {
+        // On H800 M=1 decode, split N=128 into N=64 CTAs to double W2 SM parallelism.
+        const bool small_split = sm_count == 132 && output_rows <= 8;
+        if (output_rows <= sm_count && (task_map_len > 2 * sm_count || small_split)) {
           // Keep the default grid for the persistent N128 fallback.
-          const int split_limit = blocks / 2 < 2 * sm_count ? blocks / 2 : 2 * sm_count;
+          const bool split_all = small_split && task_map_len <= 2 * sm_count;
+          const int launch_blocks = split_all ? 2 * task_map_len : blocks;
+          const int split_limit =
+              split_all ? task_map_len : (blocks / 2 < 2 * sm_count ? blocks / 2 : 2 * sm_count);
           auto kernel = kernels::group_gemm_w4a8_w2_split_n64_kernel;
           if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    shared_bytes) != cudaSuccess)
             return false;
-          const auto config = make_launch_config(blocks, Config::kThreads, shared_bytes);
+          const auto config = make_launch_config(launch_blocks, Config::kThreads, shared_bytes);
           return cudaLaunchKernelEx(&config, kernel, output, x, x_scale,
                                     static_cast<const int32_t *>(w4), relative, common_scale,
                                     seqlens, cu_seqlens, static_cast<const int4 *>(task_map),
                                     task_map_len, source_rows, split_limit) == cudaSuccess;
         }
       }
+      constexpr bool kTmaPath = !std::is_same_v<decltype(tma_a), decltype(nullptr)>;
+      if constexpr (kTmaPath) {
+        if (routed_weights != nullptr && selected_tile_count == nullptr) {
+          auto kernel = kernels::group_gemm_w4a8_kernel<Config, kGather, Profile, decltype(tma_a),
+                                                        decltype(tma_as), true>;
+          if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   shared_bytes) != cudaSuccess)
+            return false;
+          const auto config = make_launch_config(blocks, Config::kThreads, shared_bytes);
+          return cudaLaunchKernelEx(&config, kernel, output, x, x_scale,
+                                    static_cast<const int32_t *>(w4), relative, common_scale,
+                                    row_indices, seqlens, cu_seqlens,
+                                    static_cast<const int4 *>(task_map), task_map_len, source_rows,
+                                    n, k, output_scale, swiglu_limit, tma_a, tma_as,
+                                    routed_weights) == cudaSuccess;
+        }
+      }
+      if (routed_weights != nullptr) return false;
       auto kernel = kernels::group_gemm_w4a8_kernel<Config, kGather, Profile, decltype(tma_a),
-                                                    decltype(tma_as)>;
+                                                    decltype(tma_as), false>;
       if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) !=
           cudaSuccess)
         return false;
@@ -252,7 +295,8 @@ static bool launch_group_gemm_w4a8(
                                 static_cast<const int32_t *>(w4), relative, common_scale,
                                 row_indices, seqlens, cu_seqlens,
                                 static_cast<const int4 *>(task_map), task_map_len, source_rows, n,
-                                k, output_scale, swiglu_limit, tma_a, tma_as) == cudaSuccess;
+                                k, output_scale, swiglu_limit, tma_a, tma_as,
+                                nullptr) == cudaSuccess;
     };  // NOLINT(readability/braces)
     if constexpr (!kGather && kM >= 40 && kN == 256 && kStages == 4) {
       auto make_activation_tma = [&](auto width) {
@@ -314,6 +358,29 @@ static bool launch_group_gemm_w4a8(
               return enqueue.template operator()<KernelProfile::kShortIntermediatePaired>(nullptr,
                                                                                           nullptr);
           }
+          if constexpr (kGather && kM == 8 && kN == 64) {
+            if (split_k == 4) {
+              constexpr auto sched =
+                  kernels::kernel_schedule<Config, true, KernelProfile::kShortGateN64Unroll8, false>();
+              constexpr int shm = kernels::shared_memory_bytes<Config>(sched);
+              auto sk_kernel =
+                  kernels::group_gemm_w4a8_splitk_kernel<Config, KernelProfile::kShortGateN64Unroll8, 4>;
+              if (cudaFuncSetAttribute(sk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm) !=
+                  cudaSuccess)
+                return false;
+              cudaLaunchConfig_t cfg{dim3(task_map_len, 4), dim3(Config::kThreads), shm, stream, &pdl, 1};
+              return cudaLaunchKernelEx(&cfg, sk_kernel, output, x, x_scale,
+                                        static_cast<const int32_t *>(w4), relative, common_scale,
+                                        row_indices, seqlens, cu_seqlens,
+                                        static_cast<const int4 *>(task_map), task_map_len,
+                                        source_rows, output_rows, n, k) == cudaSuccess;
+            }
+            // The short Top-8 W13 tiles benefit from less K-loop overhead on H800.
+            if (source_rows <= 3 && output_rows == 8 * source_rows && get_sm_count() == 132) {
+              return enqueue.template operator()<KernelProfile::kShortGateN64Unroll8>(nullptr,
+                                                                                     nullptr);
+            }
+          }
           return enqueue.template operator()<KernelProfile::kShortIntermediate>(nullptr, nullptr);
         }
       }
@@ -339,11 +406,11 @@ bool group_gemm_w4a8_scatter_async(void *output, const void *x, const float *x_s
                                    int task_map_len, int source_rows, int output_rows, int n, int k,
                                    cudaStream_t stream, float *output_scale, float swiglu_limit,
                                    const W4A8GemmPlan &plan, const int *selected_tile_count,
-                                   bool separate_gate_count) {
+                                   bool separate_gate_count, int split_k) {
   return launch_group_gemm_w4a8(output, x, x_scale, w4, relative, common_scale, row_indices,
                                 seqlens, cu_seqlens, task_map, task_map_len, source_rows,
                                 output_rows, n, k, stream, output_scale, swiglu_limit, true, plan,
-                                selected_tile_count, separate_gate_count);
+                                selected_tile_count, separate_gate_count, nullptr, split_k);
 }
 
 bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *x_scale,
@@ -352,10 +419,13 @@ bool group_gemm_w4a8_multistage_async(void *output, const void *x, const float *
                                       const int *cu_seqlens, const void *task_map, int task_map_len,
                                       int source_rows, int output_rows, int n, int k,
                                       cudaStream_t stream, const W4A8GemmPlan &plan,
-                                      const int *selected_tile_count) {
-  return launch_group_gemm_w4a8(output, x, x_scale, w4, relative, common_scale, nullptr, seqlens,
-                                cu_seqlens, task_map, task_map_len, source_rows, output_rows, n, k,
-                                stream, nullptr, 0.0f, false, plan, selected_tile_count);
+                                      const int *selected_tile_count,
+                                      const int *row_indices,
+                                      const float *routed_weights) {
+  return launch_group_gemm_w4a8(output, x, x_scale, w4, relative, common_scale, row_indices,
+                                seqlens, cu_seqlens, task_map, task_map_len, source_rows,
+                                output_rows, n, k, stream, nullptr, 0.0f, false, plan,
+                                selected_tile_count, false, routed_weights);
 }
 
 }  // namespace group_gemm_cp_async

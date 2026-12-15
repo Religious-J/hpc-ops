@@ -87,6 +87,7 @@ enum class KernelProfile {
   kShortDownDynamicN,
   kTwelveScaleDownDynamicN,
   kShortIntermediatePaired,
+  kShortGateN64Unroll8,
 };
 
 constexpr int kShortHidden = 2048;
@@ -105,7 +106,9 @@ constexpr KernelSchedule kernel_schedule() {
   constexpr bool kDynamicN = Profile == KernelProfile::kShortDownDynamicN ||
                              Profile == KernelProfile::kTwelveScaleDownDynamicN;
   static_assert(!kDynamicN || (!kGather && kTma));
-  if constexpr (Profile == KernelProfile::kShortIntermediate ||
+  constexpr bool kUnrollShortGate = Profile == KernelProfile::kShortGateN64Unroll8;
+  static_assert(!kUnrollShortGate || (kGather && kM == 8 && kN == 64 && !kTma));
+  if constexpr (Profile == KernelProfile::kShortIntermediate || kUnrollShortGate ||
                 Profile == KernelProfile::kShortDownDynamicN ||
                 Profile == KernelProfile::kShortIntermediatePaired) {
     constexpr bool kGroupedScales = !kGather && kM <= 16;
@@ -119,14 +122,16 @@ constexpr KernelSchedule kernel_schedule() {
         .prefetch_common_scale = kM == 8 || kGroupedScales,
         .overlap_panels = kTma || Profile == KernelProfile::kShortIntermediatePaired,
         .narrow_large_m_tail = kM >= 40,
-        .k_unroll = kGather && kM == 8 && (kN == 128 || kN == 256) ? 4 : 1,
+        .k_unroll = kUnrollShortGate                                  ? 8
+                    : kGather && kM == 8 && (kN == 128 || kN == 256) ? 4
+                                                                  : 1,
         .min_blocks = kDefaultMinBlocks,
     };
   }
   if constexpr (Profile == KernelProfile::kTwelveScales ||
                 Profile == KernelProfile::kTwelveScalesPaired ||
                 Profile == KernelProfile::kTwelveScaleDownDynamicN) {
-    if constexpr (kGather && kM >= 40) return {.narrow_large_m_tail = true};
+    if constexpr (kGather && kM >= 40) return {.narrow_large_m_tail = true, .min_blocks = kDefaultMinBlocks};
     constexpr bool kPaired = Profile == KernelProfile::kTwelveScalesPaired;
     constexpr auto kCopy = !kGather                          ? ActivationLoad::kGroupedMathRows
                            : (kWarpGather || kWarpGatherM16) ? ActivationLoad::kWarpGatherRowScales

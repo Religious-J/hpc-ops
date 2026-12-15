@@ -120,7 +120,8 @@ __global__ void build_indices_kernel(const int *topk_ids_ptr, int *row_indices_p
                                      int down_num_tile_n, int gateup_task_map_len,
                                      int down_task_map_len, int total_num_topk, int num_topk,
                                      int num_expert, int num_topk_blocks, int start_expert,
-                                     int end_expert) {
+                                     int end_expert, const float *topk_scale_ptr,
+                                     float *routed_weights_ptr) {
   int idx = threadIdx.x + blockDim.x * blockIdx.x;
   if constexpr (kUsePDL) {
     cudaGridDependencySynchronize();
@@ -161,6 +162,9 @@ __global__ void build_indices_kernel(const int *topk_ids_ptr, int *row_indices_p
       int pos = cu_seqlens_ptr[my_local_expert] + counter_shm[my_local_expert] + my_local_pos;
       row_indices_ptr[pos] = my_token_idx;
       topk_pos_ptr[my_token_idx * num_topk + my_topk_j] = pos;
+      if (routed_weights_ptr != nullptr) {
+        routed_weights_ptr[pos] = topk_scale_ptr[idx];
+      }
     }
   } else {
     int task_idx = blockIdx.x - num_topk_blocks;
@@ -364,7 +368,9 @@ void launch_count_and_build(const int *topk_ids_ptr, int *row_indices_ptr, int *
                             int *cu_tiles_ptr, int4 *gateup_task_map, int4 *down_task_map,
                             int gate_up_num_tile_n, int down_num_tile_n, int gateup_task_map_len,
                             int down_task_map_len, int num_seq, int num_topk, int num_expert,
-                            int start_expert, int end_expert, cudaStream_t stream) {
+                            int start_expert, int end_expert, cudaStream_t stream,
+                            const float *topk_scale_ptr = nullptr,
+                            float *routed_weights_ptr = nullptr) {
   constexpr int kThreadPerBlock = 256;
   constexpr int kGroupPerThread = 2;
   int total_num_topk = num_seq * num_topk;
@@ -445,7 +451,8 @@ void launch_count_and_build(const int *topk_ids_ptr, int *row_indices_ptr, int *
                          (const int *)cu_seqlens_ptr, (const int *)cu_tiles_ptr,
                          (const int *)tiles_ptr, gateup_task_map, down_task_map, gate_up_num_tile_n,
                          down_num_tile_n, gateup_task_map_len, down_task_map_len, total_num_topk,
-                         num_topk, num_expert, num_topk_blocks, start_expert, end_expert);
+                         num_topk, num_expert, num_topk_blocks, start_expert, end_expert,
+                         topk_scale_ptr, routed_weights_ptr);
     }
   }
 }
@@ -460,6 +467,21 @@ void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_p
                                    int down_num_tile_n, int gateup_task_map_len,
                                    int down_task_map_len, int num_seq, int num_topk, int num_expert,
                                    int eprank, int tile_m, cudaStream_t stream) {
+  count_and_build_indices_async(topk_ids_ptr, row_indices_ptr, topk_pos_ptr, seqlens_ptr,
+                                cu_seqlens_ptr, tiles_ptr, cu_tiles_ptr, gateup_task_map_ptr,
+                                down_task_map_ptr, gate_up_num_tile_n, down_num_tile_n,
+                                gateup_task_map_len, down_task_map_len, num_seq, num_topk,
+                                num_expert, eprank, tile_m, stream, nullptr, nullptr);
+}
+
+void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_ptr,
+                                   void *topk_pos_ptr, void *seqlens_ptr, void *cu_seqlens_ptr,
+                                   void *tiles_ptr, void *cu_tiles_ptr, void *gateup_task_map_ptr,
+                                   void *down_task_map_ptr, int gate_up_num_tile_n,
+                                   int down_num_tile_n, int gateup_task_map_len,
+                                   int down_task_map_len, int num_seq, int num_topk, int num_expert,
+                                   int eprank, int tile_m, cudaStream_t stream,
+                                   const float *topk_scale_ptr, float *routed_weights_ptr) {
   constexpr bool kUsePDL = true;
 
   int start_expert = eprank * num_expert;
@@ -474,7 +496,8 @@ void count_and_build_indices_async(const void *topk_ids_ptr, void *row_indices_p
         (const int *)topk_ids_ptr, (int *)row_indices_ptr, (int *)topk_pos_ptr, (int *)seqlens_ptr,
         (int *)cu_seqlens_ptr, (int *)tiles_ptr, (int *)cu_tiles_ptr, gate_up_tm, down_tm,
         gate_up_num_tile_n, down_num_tile_n, gateup_task_map_len, down_task_map_len, num_seq,
-        num_topk, num_expert, start_expert, end_expert, stream);
+        num_topk, num_expert, start_expert, end_expert, stream, topk_scale_ptr,
+        routed_weights_ptr);
   };
   switch (tile_m) {
     case 8:

@@ -9,6 +9,7 @@
 #include "src/fuse_moe/sm90/w4a8_prepare.cuh"
 #include "src/fuse_moe/sm90/w4a8_quant.cuh"
 #include "src/group_gemm/build_task_map.h"
+#include "src/utils/utils.h"
 
 namespace hpc {
 namespace fuse_moe {
@@ -83,15 +84,13 @@ constexpr int kGateTilePrefixThreads = 256;
 constexpr int kGateExpertsPerThread = 2;
 
 __global__ void build_w13_tile_prefix_kernel(const int *seqlens, int *tiles, int *cu_tiles,
-                                             int num_experts) {
-  // The separate W13 map is used by the M48 gate and M40 down plan.
-  constexpr int kTileM = 48;
+                                             int num_experts, int tile_m) {
   cudaGridDependencySynchronize();
   int counts[kGateExpertsPerThread];
 #pragma unroll
   for (int i = 0; i < kGateExpertsPerThread; ++i) {
     const int expert = threadIdx.x * kGateExpertsPerThread + i;
-    counts[i] = expert < num_experts ? (seqlens[expert] + kTileM - 1) / kTileM : 0;
+    counts[i] = expert < num_experts ? (seqlens[expert] + tile_m - 1) / tile_m : 0;
     if (expert < num_experts) tiles[expert] = counts[i];
   }
   using BlockScan = cub::BlockScan<int, kGateTilePrefixThreads>;
@@ -114,7 +113,7 @@ bool launch_w13_task_map(const W4A8MoeWorkspace &workspace, int num_experts,
   attr.val.programmaticStreamSerializationAllowed = 1;
   const cudaLaunchConfig_t config{dim3(1), dim3(kGateTilePrefixThreads), 0, stream, &attr, 1};
   if (cudaLaunchKernelEx(&config, build_w13_tile_prefix_kernel, workspace.seqlens, workspace.tiles,
-                         workspace.cu_tiles, num_experts) != cudaSuccess)
+                         workspace.cu_tiles, num_experts, plan.gate_up.tile_m) != cudaSuccess)
     return false;
   group_gemm_cp_async::launch_build_two_task_maps(
       workspace.gate_up_task_map, nullptr, workspace.cu_tiles, workspace.tiles, num_experts,
@@ -145,19 +144,32 @@ W4A8MoePlan make_w4a8_moe_plan(const W4A8MoeShape &shape) {
   const bool adapt_narrow =
       w4a8_kernels::can_adapt_narrow_gate(shape, total_num_seq, gate_up, down);
   // Both large tilings share a map sized for the smaller height.
-  const bool adapt_large = w4a8_kernels::can_adapt_large_tiles(gate_up, down);
+  const bool adapt_large = w4a8_kernels::can_adapt_large_tiles(shape, gate_up, down);
   const int gate_tile_m = adapt_large ? w4a8_kernels::kAdaptiveWideTile : gate_up.tile_m;
   const int down_tile_m = adapt_large ? w4a8_kernels::kAdaptiveWideTile : down.tile_m;
   const int gate_map_len =
       adapt_narrow ? max_tiles(w4a8_kernels::kAdaptiveNarrowGateTile) * (2 * gate_up_num_tile_n)
                    : max_tiles(gate_tile_m) * gate_up_num_tile_n;
-  return {total_num_seq,
-          gate_up,
-          down,
-          gate_up_num_tile_n,
-          down_num_tile_n,
-          gate_map_len,
-          max_tiles(down_tile_m) * down_num_tile_n};
+  W4A8MoePlan plan{total_num_seq,
+                  gate_up,
+                  down,
+                  gate_up_num_tile_n,
+                  down_num_tile_n,
+                  gate_map_len,
+                  max_tiles(down_tile_m) * down_num_tile_n,
+                  false,
+                  1};
+  const bool adapt_tile = w4a8_kernels::can_adapt_tile(shape, plan) ||
+      w4a8_kernels::can_adapt_narrow_gate(shape, total_num_seq, gate_up, down);
+  const bool fuse_prepare = w4a8_kernels::can_fuse_prepare(shape, plan);
+  plan.fuse_down_reduce = !adapt_tile && !fuse_prepare && num_seq >= 512 && down.tile_m >= 40 &&
+      down.tile_n == 256 && (intermediate_size == 512 || intermediate_size == 1536);
+  // Note: do NOT gate on !fuse_prepare because can_fuse_prepare is true for M=1, K=8.
+  const bool use_split_k = !adapt_tile && !gate_up.fuse_gate_up_quant && num_seq == 1 &&
+      num_topk == 8 && hidden_size == 2048 && intermediate_size == 512 &&
+      gate_up.tile == group_gemm_cp_async::W4A8GemmPlan::Tile::kGateM8N64 && get_sm_count() == 132;
+  plan.gate_up_split_k = use_split_k ? 4 : 1;
+  return plan;
 }
 
 bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *gate_up_weight_ptr,
@@ -184,7 +196,8 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
     auto *seqlens_to_reset = num_seq > 128 || adapt_tile ? workspace.seqlens : nullptr;
     if (!w4a8_quantize_async<false>(input_ptr, workspace.gate_up_input,
                                     workspace.gate_up_input_scale, num_seq, hidden_size, stream,
-                                    seqlens_to_reset, num_experts)) {
+                                    seqlens_to_reset, num_experts, 0.0f,
+                                    plan.fuse_down_reduce ? output_ptr : nullptr)) {
       return false;
     }
 
@@ -200,7 +213,9 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
           separate_maps ? nullptr : workspace.gate_up_task_map, workspace.down_task_map,
           separate_maps ? 0 : plan.gate_up_num_tile_n, plan.down_num_tile_n,
           separate_maps ? 0 : plan.gate_up_task_map_len, plan.down_task_map_len, num_seq, num_topk,
-          num_experts, /*rank_ep=*/0, plan.down.tile_m, stream);
+          num_experts, /*rank_ep=*/0, plan.down.tile_m, stream,
+          plan.fuse_down_reduce ? topk_scale_ptr : nullptr,
+          plan.fuse_down_reduce ? workspace.routed_weights : nullptr);
       // Reuse the prefix scratch after routing has published the W2 map.
       if (separate_maps && !launch_w13_task_map(workspace, num_experts, plan, stream)) return false;
     }
@@ -216,26 +231,30 @@ bool fuse_moe_w4a8_async(void *output_ptr, const void *input_ptr, const void *ga
           workspace.seqlens, workspace.cu_seqlens, workspace.gate_up_task_map,
           plan.gate_up_task_map_len, num_seq, total_num_seq, 2 * intermediate_size, hidden_size,
           stream, gate_up_output_scale, swiglu_limit, plan.gate_up, selected_tile_count,
-          adapt_narrow)) {
+          adapt_narrow, plan.gate_up_split_k)) {
     return false;
   }
 
   if (!plan.gate_up.fuse_gate_up_quant &&
       !w4a8_quantize_async<true>(workspace.gate_up_output, workspace.down_input,
                                  workspace.down_input_scale, total_num_seq, intermediate_size,
-                                 stream, nullptr, 0, swiglu_limit)) {
+                                 stream, nullptr, 0, swiglu_limit, nullptr, plan.gate_up_split_k)) {
     return false;
   }
 
   if (!group_gemm_cp_async::group_gemm_w4a8_multistage_async(
-          workspace.down_output, workspace.down_input, workspace.down_input_scale, down_weight_ptr,
+          plan.fuse_down_reduce ? output_ptr : workspace.down_output,
+          workspace.down_input, workspace.down_input_scale, down_weight_ptr,
           down_scale_ptr, down_common_scale_ptr, workspace.seqlens, workspace.cu_seqlens,
           workspace.down_task_map, plan.down_task_map_len, total_num_seq, total_num_seq,
           hidden_size, intermediate_size, stream, plan.down,
-          adapt_wide ? selected_tile_count : nullptr)) {
+          adapt_wide ? selected_tile_count : nullptr,
+          plan.fuse_down_reduce ? workspace.row_indices : nullptr,
+          plan.fuse_down_reduce ? workspace.routed_weights : nullptr)) {
     return false;
   }
 
+  if (plan.fuse_down_reduce) return true;
   return launch_w4a8_reduce(output_ptr, topk_scale_ptr, workspace, shape, total_num_seq, stream);
 }
 
